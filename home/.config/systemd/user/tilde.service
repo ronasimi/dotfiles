@@ -1,23 +1,26 @@
 [Unit]
-Description=tilde overview
+Description=tilde overview (Zsh + rTorrent + btop)
 After=network.target
 
 [Service]
 Type=forking
-ExecStartPre=/usr/bin/bash -c 'if test -e ~/.session/rtorrent.lock && test -z "$(pidof rtorrent)"; then rm -f ~/.session/rtorrent.lock; fi'
+
+# Discard a stale rTorrent lock only when no rTorrent process is running.
+ExecStartPre=/usr/bin/bash -c 'if test -e ~/.session/rtorrent.lock && ! pidof rtorrent >/dev/null; then rm -f ~/.session/rtorrent.lock; fi'
 ExecStartPre=-/usr/bin/tmux -L tilde kill-server
 
-# Pane layout sequence:
-# 1. Spawns a Zsh shell in Pane 0 on a large 240x60 virtual canvas to prevent proportional stretching upon attachment.
-# 2. Splits Pane 0 horizontally (40% width) for btop (Pane 1).
-# 3. Splits btop vertically, sharing space with nvtop (Pane 2).
-# 4. Splits nvtop vertically, sharing space with rustnet (Pane 3).
-# 5. Splits rustnet vertically with -b, injecting ctop above it with exactly 7 lines.
-# 6. Explicitly resizes btop (Pane 1) to exactly 25 lines.
-# 7. Splits original Pane 0 vertically (50% height) for rtorrent on the bottom left (Pane 5).
-ExecStart=/usr/bin/bash -c '/usr/bin/tmux -L tilde new-session -x 240 -y 60 -s tilde -n tilde -d "zsh; /usr/bin/tmux -L tilde kill-session -t tilde" && /usr/bin/tmux -L tilde split-window -h -p 45 "btop" && /usr/bin/tmux -L tilde split-window -v -p 45 "nvtop -i" && /usr/bin/tmux -L tilde split-window -v -p 75 "rustnet" && /usr/bin/tmux -L tilde split-window -v -b -p 35 "ctop" && /usr/bin/tmux -L tilde resize-pane -t tilde:tilde.1 -y 25 && /usr/bin/tmux -L tilde split-window -v -p 50 -t tilde:tilde.0 "rtorrent"'
+# Start with a fixed virtual size, then let tmux resize on attachment.
+# Pane 0: Zsh, entire left (55%% width)
+# Pane 1: btop, upper-right (45%% width, 50%% height)
+# Pane 2: rTorrent, lower-right (45%% width, 50%% height)
+# Keep an interactive shell open if rTorrent fails instead of losing the pane.
+# The startup error remains on-screen for troubleshooting.
+ExecStart=/usr/bin/bash -c '/usr/bin/tmux -L tilde new-session -x 240 -y 60 -s tilde -n tilde -d "zsh; /usr/bin/tmux -L tilde kill-session -t tilde" && /usr/bin/tmux -L tilde split-window -t tilde:tilde.0 -h -p 45 "btop" && /usr/bin/tmux -L tilde split-window -t tilde:tilde.1 -v -p 50 "rtorrent || exec zsh -li" && /usr/bin/tmux -L tilde select-pane -t tilde:tilde.0'
 
-ExecStop=/usr/bin/bash -c '/usr/bin/tmux -L tilde send-keys -t tilde:tilde.5 C-q; while pidof rtorrent > /dev/null; do echo stopping rtorrent...; sleep 1; done'
+# Ask rTorrent to quit and allow up to 5 seconds before closing this
+# dedicated tmux session. Check its pane, not unrelated rTorrent PIDs.
+ExecStop=/usr/bin/bash -c '/usr/bin/tmux -L tilde send-keys -t tilde:tilde.2 C-q 2>/dev/null || :; for ((i=0; i<20; i++)); do /usr/bin/tmux -L tilde display-message -p -t tilde:tilde.2 "#{pane_id}" >/dev/null 2>&1 || break; sleep 0.25; done; /usr/bin/tmux -L tilde kill-session -t tilde 2>/dev/null || :'
+TimeoutStopSec=10
 Restart=on-failure
 
 [Install]

@@ -26,7 +26,9 @@ hl.animation({ leaf = "specialWorkspaceOut", enabled = true, speed = 3.5, spring
 hl.animation({ leaf = "windowsIn", enabled = true, speed = 3.5, spring = "human_optimal_in", style = "popin 85%" })
 -- Boosted speed multiplier to 4.6 to compensate for the asymptotic tail of the critically damped curve.
 hl.animation({ leaf = "windowsMove", enabled = true, speed = 4.6, spring = "no_overshoot_spring" })
-hl.animation({ leaf = "windowsOut", enabled = true, speed = 3.5, spring = "window_spring_out", style = "popin 80%" }) 
+-- Speed tuned to 3.2 so the close settles in the same time as windowsIn (τ = 2/dampening):
+-- window_spring_out (dampening 29.5) settles faster than human_optimal_in (27), so it is slowed to match.
+hl.animation({ leaf = "windowsOut", enabled = true, speed = 3.2, spring = "window_spring_out", style = "popin 80%" })
 
 -- Wobble on move/resize: spring matched to the windowsIn curve (human_optimal_in)
 hl.config({

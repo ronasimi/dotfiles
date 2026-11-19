@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+repo="$HOME/.hermes/hermes-agent"
+patch="$HOME/.hermes/desktop-no-close.patch"
+if git -C "$repo" apply --reverse --check "$patch" >/dev/null 2>&1; then
+  echo "Hermes Desktop close-button patch is already applied."
+else
+  git -C "$repo" apply --check "$patch"
+  git -C "$repo" apply "$patch"
+  echo "Applied the saved Hermes Desktop close-button patch."
+fi
+exec "$HOME/.local/bin/hermes" desktop --build-only --force-build

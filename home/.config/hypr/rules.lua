@@ -24,6 +24,14 @@ hl.layer_rule({
 })
 
 hl.layer_rule({
+    name         = "hyprneuro-blur",
+    match        = { namespace = "^hyprneuro$" },
+    blur         = true,
+    blur_popups  = true,
+    ignore_alpha = 0.2,
+})
+
+hl.layer_rule({
     name         = "walker-launcher",
     match        = { namespace = "^(walker)$" },
     animation    = "fade",
@@ -41,6 +49,7 @@ local workspace_rules = {
     { ws = "8",                  class = "^(PrusaSlicer)$" },
     { ws = "special:system-monitoring", class = "^(scratchpad)$" },
     { ws = "special:pi", class = "^(pi-terminal)$" },
+    { ws = "special:hermes", class = "^(com\\.nousresearch\\.hermes)$" },
 }
 
 for _, rule in ipairs(workspace_rules) do

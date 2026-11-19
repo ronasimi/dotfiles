@@ -1,15 +1,30 @@
 #!/usr/bin/env bash
 # Multi-model Vulkan llama.cpp server controller for systemd --user.
 set -euo pipefail
+# Ordinary stack only. Both MoE profiles are on-demand and exclusive.
 MODELS=(text omni decision)
+MOE_MODELS=(littlemoe bigmoe)
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 SOCK_DIR="$RUNTIME_DIR/lfm"
 MODEL_DIR="${LFM_MODEL_DIR:-$HOME/.models}"
 SERVER="${LFM_SERVER:-/usr/local/bin/llama-server}"
+# Optional model overrides: LFM_LITTLEMOE_MODEL and LFM_BIGMOE_MODEL.
+# Legacy 'lfm moe' remains an alias for 'lfm littlemoe'.
+# Intentional path split: 8B is in ~/.models, 24B in ~/models.
 # No ~/.config/lfm/settings.sh or prewarm directory. Presets live in this script.
 # Only the selected preset name is persisted (XDG_STATE_HOME, not XDG_CONFIG_HOME).
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/lfm"
 PRESET_FILE="$STATE_DIR/preset"
+LITTLEMOE_MODEL_FILE="$STATE_DIR/littlemoe-model"
+BIGMOE_MODEL_FILE="$STATE_DIR/bigmoe-model"
+# Independently persisted MCP scope: off (default), text, omni, both.
+# Does not alter model presets or Pi's tools.
+MCP_FILE="$STATE_DIR/mcp"
+MCP_CONFIG="${LFM_MCP_CONFIG:-$HOME/.config/llama-google-mcp/mcp.json}"
+# If llama.cpp was built without an embedded WebUI, supply extracted UI assets:
+#   lfm webui path /absolute/path/to/ui/dist
+# Leave unset to use the WebUI embedded in the llama-server binary.
+UI_PATH_FILE="$STATE_DIR/ui-path"
 for key in LFM_PI_CWD LFM_PI_SDK LFM_PI_BIN; do
   [[ ! -v "$key" ]] || export "$key"
 done
@@ -19,20 +34,61 @@ usage() {
   cat <<'USAGE'
 Usage: lfm preset [show|list|balanced|fastest|memory-saving]
        lfm --preset [show|list|balanced|fastest|memory-saving]
+       lfm mcp [show|off|text|omni|both|on]
+       lfm mcp enable [text|omni|both] | disable [text|omni|both]
+       lfm webui [show|check [text|omni|littlemoe|bigmoe|moe]|open [model]|path [DIR|off]]
+       lfm littlemoe [MODEL.gguf]  # LFM2.5 8B Q5_K_M, on demand
+       lfm bigmoe [MODEL.gguf]     # LFM2.5 24B IQ4_XS, on demand
+       lfm moe [MODEL.gguf]        # compatibility alias for littlemoe
+       lfm bench [littlemoe|bigmoe] [llama-bench args]  # grid-search ngl/ubatch/threads/op-offload
        lfm setup | start [model|all] | stop [model|all]
            | restart [model|all] | switch [model|all] | status [model|all]
            | warmup [model] | command [model] | doctor | logs [model]
            | enable [model|all] | disable [model|all]
 
 Presets: balanced (default), fastest, memory-saving.
-Setting a preset saves it in ~/.local/state/lfm/preset (or XDG_STATE_HOME)
-and restarts only the currently active model services.
+A preset changes only inference settings. MCP is independently persisted as
+~/.local/state/lfm/mcp (or XDG_STATE_HOME) and DEFAULTS TO OFF.
+MCP config: ~/.config/llama-google-mcp/mcp.json (override LFM_MCP_CONFIG).
+MCP changes restart only affected active model services. D1 never gets MCP.
+The WebUI is enabled for text at http://127.0.0.1:8081/, Omni at
+http://127.0.0.1:8082/, and either on-demand MoE at :8080.
+Use 'lfm webui check' (or 'lfm webui check bigmoe') for HTTP 404.
+If server lacks embedded UI assets, set 'lfm webui path /path/to/ui/dist'.
 Models: text=128K/Vulkan 8081; omni=32K 8082; decision=1K 8083.
-All three use Q4_0 for causal KV where applicable; D1 has no causal KV.
+Optional: littlemoe=8B Q5_K_M 128K, bigmoe=24B IQ4_XS 64K, port 8080.
+The on-demand models evict all other LFM servers, and each other.
+'lfm start all' stops both MoE services and starts text/omni/decision.
+Neither MoE service is enabled at login. Both preserve the client alias
+'lfm-moe', port 8080 and the Unix socket $XDG_RUNTIME_DIR/lfm/moe.sock.
+Paths are persisted per-mode for systemd if a model file is passed explicitly.
+Automatic GPU budget: amdgpu's VRAM + GTT totals (sysfs), capped at
+LFM_GPU_CAP_MIB (8192), minus what is already allocated (compositor, other LFM
+servers). Before launch each GPU model's estimated need (file sizes + KV +
+compute) is compared with it: MoE falls back to -ngl 8, small models to CPU.
+LFM_GPU_FIT=0 disables; LFM_GPU_FREE_MIB overrides detection; 'lfm doctor' shows it.
+Memory tiers (16 GB shared APU): experts stay on NVMe (mmap) -> RAM page cache;
+GPU buffers (non-expert weights, KV, compute) live in GTT, i.e. pinned system
+RAM. GPU buffers use the 2 GiB BIOS carve-out (device-local VRAM) first and
+spill into GTT; LFM_VK_HOST_MEMORY=1 forces everything into GTT instead
+(sets GGML_VK_PREFER_HOST_MEMORY=1; default off; A/B it with lfm bench).
+Server RAM prompt cache (newer builds default to 8 GiB!): text 1024 MiB, omni
+256, decision 0 (LFM_TEXT_RAM_CACHE_MIB etc.).
+Optional bigmoe GPU expert cache: LFM_BIGMOE_CACHE_MIB=0 (default) | N | auto
+(auto = free carve-out minus LFM_BIGMOE_GPU_RESERVE_MIB; usually 0 here since
+weights/KV fill the carve-out first). Decode only (batches <= 32 tokens).
+LFM_BIGMOE_CPU_SHARE (0.95) = share of cache misses computed on the CPU.
+Host protection (written by 'lfm setup'): every unit gets Nice (LFM_NICE, 6),
+SCHED_BATCH and a low CPUWeight; MoE units also get MemoryHigh = MemTotal -
+LFM_HOST_RESERVE_MIB (3072), no swap, OOM-first.
+Set LFM_MOE_MEMHIGH_MIB=0 before 'lfm setup' to skip the memory cap.
+Additional RAM prompt cache: bigmoe 0 MiB, littlemoe 512 MiB (new builds).
+All normal models use Q4_0 for causal KV where applicable; D1 has no causal KV.
 No ~/.config/lfm settings or prewarm files are read.
 Optional explicit prewarm payloads: LFM_TEXT_PREWARM_JSON,
-LFM_OMNI_PREWARM_JSON, LFM_DECISION_PREWARM_JSON.
+LFM_OMNI_PREWARM_JSON, LFM_DECISION_PREWARM_JSON, LFM_LITTLEMOE_PREWARM_JSON, LFM_BIGMOE_PREWARM_JSON.
 Default target: all for start/stop/restart/status; text for switch/logs.
+'lfm status all'/'lfm stop all' include both MoEs; 'lfm start all' never does.
 USAGE
 }
 valid_preset() {
@@ -55,9 +111,9 @@ list_presets() {
   selected="$(selected_preset)" || return
   printf 'Current preset: %s\n' "$selected"
   printf '  %-14s %-20s %s\n' 'Preset' 'Backends (T/O/D)' 'Batch/ubatch (Text, Omni)'
-  printf '  %-14s %-20s %s\n' 'balanced'       'Vulkan/Vulkan/CPU' '2048/512, 2048/512; threads 2/2/2'
+  printf '  %-14s %-20s %s\n' 'balanced'       'Vulkan/Vulkan/CPU' '512/128, 512/128; threads 2/2/2'
   printf '  %-14s %-20s %s\n' 'fastest'        'Vulkan/Vulkan/CPU' '512/128,   512/128; threads 4/4/4'
-  printf '  %-14s %-20s %s\n' 'memory-saving'  'Vulkan/CPU/CPU'    '2048/256, 1024/256; threads 4/6/4'
+  printf '  %-14s %-20s %s\n' 'memory-saving'  'Vulkan/CPU/CPU'    '512/128, 1024/256; threads 4/6/4'
 }
 set_preset() {
   local value="$1" temp
@@ -94,6 +150,309 @@ preset_cli() {
     *) set_preset "$1" ;;
   esac
 }
+# Set a file atomically, respecting user-only state permissions.
+write_state() {
+  local destination="$1" value="$2" temp
+  mkdir -p "$STATE_DIR"; chmod 0700 "$STATE_DIR"
+  temp="$(mktemp "$STATE_DIR/.state.XXXXXXXX")"
+  printf '%s\n' "$value" > "$temp"
+  chmod 0600 "$temp"
+  mv -f "$temp" "$destination"
+}
+valid_mcp_mode() {
+  case "$1" in off|text|omni|both) return 0 ;; *) return 1 ;; esac
+}
+selected_mcp() {
+  local result="off"
+  if [[ -s "$MCP_FILE" ]]; then
+    IFS= read -r result < "$MCP_FILE" || true
+  fi
+  if ! valid_mcp_mode "$result"; then
+    printf 'Invalid saved LFM MCP scope %q; run lfm mcp off to reset.\n' "$result" >&2
+    return 2
+  fi
+  printf '%s\n' "$result"
+}
+mcp_applies() {
+  local mode="$1" target="$2"
+  case "$mode:$target" in
+    both:text|both:omni|text:text|omni:omni) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+# Ensures JSON config will actually be consumable by the stdio MCP interface.
+validate_mcp_config() {
+  if [[ ! -r "$MCP_CONFIG" ]]; then
+    printf 'MCP config is missing/unreadable: %s\n' "$MCP_CONFIG" >&2
+    printf 'Generate Workspace config first (without Google Home), or override LFM_MCP_CONFIG.\n' >&2
+    return 1
+  fi
+  python3 - "$MCP_CONFIG" <<'PYMCP'
+import json, sys
+try:
+    with open(sys.argv[1], encoding='utf-8') as f:
+        config = json.load(f)
+    servers = config.get('mcpServers')
+    if not isinstance(servers, dict) or not servers:
+        raise ValueError('mcpServers must be a nonempty object')
+    if any(not isinstance(v, dict) or not isinstance(v.get('command'), str) or not v['command'] for v in servers.values()):
+        raise ValueError('each MCP server needs a command string')
+except (OSError, ValueError, TypeError) as error:
+    print('Invalid MCP config:', error, file=sys.stderr)
+    sys.exit(1)
+PYMCP
+}
+mcp_show() {
+  local mode
+  mode="$(selected_mcp)" || return
+  printf 'MCP scope: %s (default: off)\n' "$mode"
+  printf '  text: %s\n' "$(mcp_applies "$mode" text && echo enabled || echo disabled)"
+  printf '  omni: %s\n' "$(mcp_applies "$mode" omni && echo enabled || echo disabled)"
+  printf '  decision: disabled (always)\n'
+  printf '  config: %s\n' "$MCP_CONFIG"
+  if [[ "$mode" != off ]]; then
+    if validate_mcp_config; then
+      # Print names only, never the JSON, which may contain OAuth information.
+      python3 - "$MCP_CONFIG" <<'PYMCPNAMES'
+import json, sys
+with open(sys.argv[1], encoding='utf-8') as f:
+    items = json.load(f)['mcpServers']
+print('  servers:', ', '.join(items))
+PYMCPNAMES
+    fi
+  fi
+}
+mcp_set() {
+  local new="$1" old target
+  valid_mcp_mode "$new" || { printf 'Invalid MCP scope: %s\n' "$new" >&2; return 2; }
+  if ! old="$(selected_mcp)"; then
+    # Allow recovery from a corrupt state file by explicitly selecting off.
+    [[ "$new" == off ]] || return 2
+    old=invalid
+  fi
+  [[ "$new" == off ]] || validate_mcp_config || return 1
+  if [[ "$new" == "$old" ]]; then
+    printf 'MCP already %s; no restart required.\n' "$new"
+    return 0
+  fi
+  write_state "$MCP_FILE" "$new"
+  printf 'MCP scope: %s -> %s (persisted)\n' "$old" "$new"
+  if command -v systemctl >/dev/null && [[ -f "$SYSTEMD_UNIT" ]]; then
+    for target in text omni; do
+      if mcp_applies "$old" "$target" && mcp_applies "$new" "$target"; then continue; fi
+      if ! mcp_applies "$old" "$target" && ! mcp_applies "$new" "$target"; then continue; fi
+      if systemctl --user is-active --quiet "lfm@$target.service"; then
+        printf 'Restarting active %s for MCP change...\n' "$target"
+        systemctl --user restart "lfm@$target.service" || return 1
+      fi
+    done
+  fi
+}
+mcp_cli() {
+  local mode action="${1:-show}" subject="${2:-both}"
+  mode="$(selected_mcp)" || { [[ "$action" == off ]] || return 2; mode=off; }
+  case "$action" in
+    show|status) mcp_show ;;
+    off|text|omni|both) mcp_set "$action" ;;
+    on) mcp_set both ;;
+    enable|disable)
+      case "$subject" in text|omni|both) ;; *) printf 'Unknown MCP target: %s\n' "$subject" >&2; return 2 ;; esac
+      local t=0 o=0
+      mcp_applies "$mode" text && t=1
+      mcp_applies "$mode" omni && o=1
+      if [[ "$action" == enable ]]; then
+        [[ "$subject" != text && "$subject" != both ]] || t=1
+        [[ "$subject" != omni && "$subject" != both ]] || o=1
+      else
+        [[ "$subject" != text && "$subject" != both ]] || t=0
+        [[ "$subject" != omni && "$subject" != both ]] || o=0
+      fi
+      if ((t && o)); then mcp_set both
+      elif ((t)); then mcp_set text
+      elif ((o)); then mcp_set omni
+      else mcp_set off
+      fi
+      ;;
+    *) printf 'Usage: lfm mcp [show|off|text|omni|both|on|enable TARGET|disable TARGET]\n' >&2; return 2 ;;
+  esac
+}
+selected_ui_path() {
+  local value="${LFM_WEBUI_PATH:-}"
+  if [[ -z "$value" && -s "$UI_PATH_FILE" ]]; then
+    IFS= read -r value < "$UI_PATH_FILE" || true
+  fi
+  if [[ "$value" == off ]]; then value=""; fi
+  printf '%s\n' "$value"
+}
+# Rebuilds with embedded UI or serves a supplied, already-built WebUI directory.
+set_ui_path() {
+  local value="$1" target
+  if [[ "$value" != off ]]; then
+    [[ -f "$value/index.html" ]] || { printf 'Missing index.html in %s\n' "$value" >&2; return 1; }
+    value="$(cd -- "$value" && pwd -P)"
+  fi
+  write_state "$UI_PATH_FILE" "$value"
+  printf 'WebUI asset path: %s\n' "$value"
+  for target in text omni littlemoe bigmoe; do
+    if [[ -f "$SYSTEMD_UNIT" ]] && systemctl --user is-active --quiet "lfm@$target.service"; then
+      systemctl --user restart "lfm@$target.service" || return 1
+    fi
+  done
+}
+webui_check() {
+  python3 - "${1:-all}" <<'PYWEBUI'
+import sys, urllib.request, urllib.error
+client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+problems = 0
+target = sys.argv[1]
+models = [('text', 8081), ('omni', 8082)] if target == 'all' else \
+    [('text', 8081), ('omni', 8082), ('littlemoe', 8080), ('bigmoe', 8080)]
+if target == 'moe': target = 'littlemoe'
+if target != 'all':
+    models = [pair for pair in models if pair[0] == target]
+    if not models: raise SystemExit('Unknown WebUI target: ' + target)
+for name, port in models:
+    base = f'http://127.0.0.1:{port}'
+    def probe(path):
+        try:
+            with client.open(base + path, timeout=4) as result:
+                return result.status, result.headers.get('Content-Type',''), result.read(400)
+        except urllib.error.HTTPError as e:
+            return e.code, e.headers.get('Content-Type',''), e.read(400)
+        except (OSError, TimeoutError) as e:
+            return 0, '', str(e).encode()
+    health, _, _ = probe('/health')
+    root, kind, payload = probe('/')
+    if root == 200 and ('html' in kind or b'<html' in payload.lower() or b'<!doctype' in payload.lower()):
+        print(f'{name:5} {base}/  WebUI OK  (health={health})')
+    elif health == 200 and root == 404:
+        problems += 1
+        print(f'{name:5} {base}/  HTTP 404: API works, but WebUI assets missing or UI disabled')
+        print('      Check lfm command ' + name + '; use lfm webui path /path/to/ui/dist, or rebuild with LLAMA_BUILD_UI=ON')
+    elif not health and not root:
+        problems += 1
+        print(f'{name:5} {base}/  OFFLINE: lfm status {name}; lfm logs {name}')
+    else:
+        problems += 1
+        print(f'{name:5} {base}/  root HTTP {root}, health HTTP {health}, content-type={kind}')
+        print('      Check lfm logs ' + name)
+print('Note: a 404 from /tools alone can be benign on older llama.cpp builds with tools disabled.')
+raise SystemExit(1 if problems else 0)
+PYWEBUI
+}
+webui_cli() {
+  case "${1:-show}" in
+    show|urls)
+      printf 'text       http://127.0.0.1:8081/\nomni       http://127.0.0.1:8082/\nlittlemoe  http://127.0.0.1:8080/ (on demand)\nbigmoe     http://127.0.0.1:8080/ (on demand)\n'
+      printf 'WebUI assets: %s\n' "$(selected_ui_path)"
+      ;;
+    check|doctor) webui_check "${2:-all}" ;;
+    open)
+      local target="${2:-text}" port
+      case "$target" in text) port=8081 ;; omni) port=8082 ;; moe|littlemoe|bigmoe) port=8080 ;; *) printf 'Specify text, omni, littlemoe, or bigmoe\n' >&2; return 2 ;; esac
+      command -v xdg-open >/dev/null || { echo 'xdg-open not installed' >&2; return 1; }
+      xdg-open "http://127.0.0.1:$port/"
+      ;;
+    path)
+      if [[ -z "${2:-}" ]]; then printf 'WebUI assets: %s\n' "$(selected_ui_path)"
+      else set_ui_path "$2"; fi
+      ;;
+    *) printf 'Usage: lfm webui [show|check [MODEL]|open [MODEL]|path [DIR|off]]\n' >&2; return 2 ;;
+  esac
+}
+
+# Both profiles explicitly prefer *stock* LFM2.5 releases; never glob other finetunes.
+# Existing ~/.local/state/lfm/moe-model is intentionally NOT inherited: it may
+# refer to an obsolete Hermes/abliterated GGUF rather than the stock 8B.
+littlemoe_model_path() {
+  local path="${LFM_LITTLEMOE_MODEL:-${LFM_MOE_MODEL:-}}"
+  if [[ -z "$path" && -s "$LITTLEMOE_MODEL_FILE" ]]; then
+    IFS= read -r path < "$LITTLEMOE_MODEL_FILE" || true
+  fi
+  if [[ -z "$path" ]]; then
+    path="$MODEL_DIR/moe/lfm2.5-8b/LFM2.5-8B-A1B-Q5_K_M.gguf"
+  fi
+  printf '%s\n' "$path"
+}
+bigmoe_model_path() {
+  local path="${LFM_BIGMOE_MODEL:-}"
+  if [[ -z "$path" && -s "$BIGMOE_MODEL_FILE" ]]; then
+    IFS= read -r path < "$BIGMOE_MODEL_FILE" || true
+  fi
+  if [[ -z "$path" ]]; then
+    # User-selected download location. Deliberately not MODEL_DIR=~/.models.
+    path="$HOME/models/moe/lfm2.5-24B/LFM2.5-24B-A2B-IQ4_XS.gguf"
+    # Recognize a later move to the same naming scheme under ~/.models.
+    if [[ ! -s "$path" && -s "$MODEL_DIR/moe/lfm2.5-24B/LFM2.5-24B-A2B-IQ4_XS.gguf" ]]; then
+      path="$MODEL_DIR/moe/lfm2.5-24B/LFM2.5-24B-A2B-IQ4_XS.gguf"
+    fi
+  fi
+  printf '%s\n' "$path"
+}
+canonical_target() {
+  case "$1" in moe) printf 'littlemoe\n' ;; *) printf '%s\n' "$1" ;; esac
+}
+# Optional flags are checked against the installed *local* llama-server, since
+# system-wide builds may lag upstream. Unknown flags must never break startup.
+server_help() {
+  if [[ -x "$SERVER" ]]; then "$SERVER" --help 2>&1 || true; fi
+}
+server_flag() {
+  [[ "$1" == *"$2"* ]]
+}
+GPU_CAP_MIB="${LFM_GPU_CAP_MIB:-8192}"
+# Prints "TOTAL USED" MiB for the first AMD GPU: VRAM+GTT as the kernel reports
+# them (so it follows ttm.pages_limit automatically), TOTAL capped at GPU_CAP_MIB.
+# USED includes the compositor and every other process on the GPU. Returns 1
+# when unknown. LFM_GPU_FREE_MIB overrides detection.
+gpu_mem_mib() {
+  if [[ "${LFM_GPU_FREE_MIB:-}" =~ ^[0-9]+$ ]]; then
+    echo "$GPU_CAP_MIB $(( GPU_CAP_MIB > LFM_GPU_FREE_MIB ? GPU_CAP_MIB - LFM_GPU_FREE_MIB : 0 ))"; return 0
+  fi
+  local d vendor vt vu gt gu total used f
+  for d in /sys/class/drm/card*/device; do
+    for f in vendor mem_info_vram_total mem_info_vram_used mem_info_gtt_total mem_info_gtt_used; do
+      [[ -r "$d/$f" ]] || continue 2
+    done
+    read -r vendor < "$d/vendor" || continue
+    [[ "$vendor" == 0x1002 ]] || continue
+    read -r vt < "$d/mem_info_vram_total" || continue
+    read -r vu < "$d/mem_info_vram_used" || continue
+    read -r gt < "$d/mem_info_gtt_total" || continue
+    read -r gu < "$d/mem_info_gtt_used" || continue
+    total=$(( (vt + gt) / 1048576 )); used=$(( (vu + gu) / 1048576 ))
+    (( total <= GPU_CAP_MIB )) || total=$GPU_CAP_MIB
+    echo "$total $used"; return 0
+  done
+  return 1
+}
+gpu_free_mib() {
+  local t u
+  read -r t u < <(gpu_mem_mib) || return 1
+  echo $(( t > u ? t - u : 0 ))
+}
+file_mib() {
+  if [[ -n "${1:-}" && -s "$1" ]]; then echo $(( $(stat -c %s -- "$1") / 1048576 )); else echo 0; fi
+}
+mem_total_mib() {
+  awk '/^MemTotal:/ { print int($2 / 1024); exit }' /proc/meminfo
+}
+# Free dedicated (BIOS-carved) VRAM in MiB on the first AMD GPU; 0 if unknown.
+# The carve-out is invisible to the OS page cache, so it is the one memory pool
+# that costs the host nothing. LFM_VRAM_FREE_MIB overrides detection.
+vram_free_mib() {
+  if [[ "${LFM_VRAM_FREE_MIB:-}" =~ ^[0-9]+$ ]]; then echo "$LFM_VRAM_FREE_MIB"; return 0; fi
+  local d vendor total used
+  for d in /sys/class/drm/card*/device; do
+    [[ -r "$d/vendor" && -r "$d/mem_info_vram_total" && -r "$d/mem_info_vram_used" ]] || continue
+    read -r vendor < "$d/vendor" || continue
+    [[ "$vendor" == 0x1002 ]] || continue
+    read -r total < "$d/mem_info_vram_total" || continue
+    read -r used < "$d/mem_info_vram_used" || continue
+    echo $(( (total - used) / 1048576 )); return 0
+  done
+  echo 0
+}
 setup() {
   if [[ ! -x "$SELF" ]]; then
     printf 'Install this script first: install -Dm755 ./lfm %q\n' "$SELF" >&2
@@ -108,7 +467,6 @@ After=default.target
 [Service]
 Type=simple
 ExecStart=%h/.bin/lfm serve %i
-ExecStartPost=-%h/.bin/lfm warmup %i
 TimeoutStartSec=1200
 Restart=on-failure
 RestartSec=2
@@ -117,18 +475,61 @@ TimeoutStopSec=10
 [Install]
 WantedBy=default.target
 UNIT
+  # Protect exclusivity even if the user starts units directly with systemctl.
+  # Conflicts is symmetric, so the ordinary stack evicts a running MoE too.
+  local mode other dropin host_high
+  # Cap model page cache + anon below MemTotal-reserve so reclaim drops *model*
+  # pages (clean, re-readable from NVMe) before desktop pages. 0 = no cap.
+  host_high="${LFM_MOE_MEMHIGH_MIB:-$(( $(mem_total_mib) - ${LFM_HOST_RESERVE_MIB:-3072} ))}"
+  (( host_high > 0 )) 2>/dev/null || host_high=0   # tiny-RAM box: skip the cap rather than fail
+  [[ "$host_high" =~ ^[0-9]+$ ]] || { echo 'Invalid LFM_MOE_MEMHIGH_MIB / LFM_HOST_RESERVE_MIB' >&2; return 2; }
+  # Every instance (text/omni/decision/MoE) yields CPU to the desktop. The
+  # batch class never preempts interactive tasks on wakeup.
+  mkdir -p "$HOME/.config/systemd/user/lfm@.service.d"
+  printf '[Service]\nNice=%s\nCPUSchedulingPolicy=batch\nCPUWeight=%s\n' \
+    "${LFM_NICE:-6}" "${LFM_CPU_WEIGHT:-60}" > "$HOME/.config/systemd/user/lfm@.service.d/20-host.conf"
+  for mode in "${MOE_MODELS[@]}"; do
+    if [[ "$mode" == littlemoe ]]; then other=bigmoe; else other=littlemoe; fi
+    dropin="$HOME/.config/systemd/user/lfm@$mode.service.d"
+    mkdir -p "$dropin"
+    cat > "$dropin/10-exclusive.conf" <<MOEUNIT
+[Unit]
+Conflicts=lfm@text.service lfm@omni.service lfm@decision.service lfm@$other.service lfm@moe.service
+After=lfm@text.service lfm@omni.service lfm@decision.service lfm@$other.service lfm@moe.service
+
+[Service]
+Restart=no
+MOEUNIT
+    {
+      printf '[Service]\n# Never swap the KV/compute buffers; die before the desktop does.\nMemorySwapMax=0\nOOMScoreAdjust=500\n'
+      (( host_high == 0 )) || printf 'MemoryHigh=%sM\n' "$host_high"
+    } > "$dropin/20-host.conf"
+  done
   systemctl --user daemon-reload
-  printf 'Installed %s\n' "$SYSTEMD_UNIT"
+  # Migrate from the previous instance name. Do not leave a duplicate :8080.
+  systemctl --user disable --now lfm@moe.service >/dev/null 2>&1 || true
+  systemctl --user disable lfm@littlemoe.service lfm@bigmoe.service >/dev/null 2>&1 || true
+  printf 'Installed %s (littlemoe/bigmoe on-demand; boot disabled)\n' "$SYSTEMD_UNIT"
+}
+ensure_setup() {
+  [[ -f "$SYSTEMD_UNIT" && -f "$HOME/.config/systemd/user/lfm@bigmoe.service.d/10-exclusive.conf" &&
+     -f "$HOME/.config/systemd/user/lfm@bigmoe.service.d/20-host.conf" &&
+     -f "$HOME/.config/systemd/user/lfm@.service.d/20-host.conf" ]] || setup
 }
 serve() {
-  local target="$1" port model projector="" ngl=99 ctx batch ubatch
-  local ctk=q4_0 ctv=q4_0 threads threads_batch fa=on poll=0 preset
-  local -a args
+  local target port model projector="" ngl=99 ctx batch ubatch socket_target alias
+  local ctk=q8_0 ctv=q4_0 threads threads_batch fa=on poll=0 preset mcp_mode ui_path
+  local -a args mcp_args=() ui_args=() perf_args=()
+  target="$(canonical_target "$1")"
+  socket_target="$target"
+  alias="lfm-$target"
   preset="$(selected_preset)" || return 2
   case "$target" in
     text)
       port=8081
       model="$MODEL_DIR/text/LFM3-1.7B-QAD-Q4_0.gguf"
+      # Fully GPU-resident (~2 GiB in GTT). Decode is DRAM-bandwidth-bound, so
+      # the GPU, not CPU threads, sets speed; CPU threads only feed it.
       ctx=131072
       args=(--jinja --temp 0.1 --top-k 50 --repeat-penalty 1.1)
       ;;
@@ -147,42 +548,217 @@ serve() {
       # D1 scores choices in a single pass and has no autoregressive KV cache.
       args=()
       ;;
+    littlemoe)
+      port=8080
+      model="$(littlemoe_model_path)"
+      # 128 is the largest previously demonstrated safe Vulkan microbatch for
+      # this Renoir machine; keep it. With --cpu-moe, -ngl only decides where
+      # the NON-expert tensors live (attention/conv, the dense first layers,
+      # shared FFN, router, KV). Those are a large share of per-token compute
+      # for A1B-class models, so put all of them on the GPU (was 8 layers).
+      # The model (~6 GB) stays fully resident in page cache: no NVMe traffic.
+      # threads: decode is DRAM-bandwidth-bound (4 of 6 cores saturate it and
+      # leave 2 for the desktop); prefill is compute-bound (all 6 cores).
+      ctx=131072; ngl=99
+      batch=512; ubatch=128; threads=4; threads_batch=6
+      ctk=q8_0; ctv=q4_0
+      args=(--jinja --load-mode mmap --no-host --cpu-moe --cache-prompt)
+      socket_target=moe; alias=lfm-moe
+      ;;
+    bigmoe)
+      port=8080
+      model="$(bigmoe_model_path)"
+      # IQ4_XS ~12.84 GB on 16 GB *shared* RAM: the model does not fully fit
+      # beside a desktop, so experts tier NVMe (mmap) -> page cache -> GPU
+      # cache. mmap keeps expert pages file-backed, so the kernel can reclaim
+      # them (and the unit's MemoryHigh makes it reclaim *these* first).
+      # When the page cache can't hold all experts, every prefill ubatch
+      # re-reads the cold ones from NVMe, so ubatch is the prefill lever:
+      # 64 -> 128 halves that traffic per token. 256 is the next step to try
+      # (watch dmesg for amdgpu ring timeouts); see 'lfm bench bigmoe'.
+      # -ngl 99 + --cpu-moe: all non-expert tensors on GPU, experts on CPU.
+      # GPU buffers fill the 2 GiB carve-out first (RAM the OS never sees), then
+      # spill into GTT (pinned RAM the page cache cannot use).
+      ctx=65536; ngl=99
+      batch=512; ubatch=128; threads=4; threads_batch=6
+      ctk=q8_0; ctv=q4_0
+      args=(--jinja --load-mode mmap --cpu-moe --cache-prompt)
+      socket_target=moe; alias=lfm-moe
+      ;;
     *) usage; return 2 ;;
   esac
-  # Exact settings from the benchmark's three selected configurations.
+  # Nov 8 benchmark: GPU text+omni 512/128 was the fastest completed pipeline
+  # (15.62 s mean). 2048/512 later caused a Renoir comp-ring timeout during a
+  # long uncached prompt. Keep GPU micro-batches <=128 until long-context
+  # stability is demonstrated; D1 and CPU-only Omni retain their settings.
+  # Balanced uses fewer CPU threads; that thread variant is not separately
+  # validated by the benchmark and should be measured under desktop load.
+  if [[ "$target" != littlemoe && "$target" != bigmoe ]]; then
   case "$preset" in
     balanced)
       if [[ "$target" == decision ]]; then
-        threads=2; threads_batch=2
+        # One-shot 600M prefill on CPU: short burst, so favour -tb over idle cores.
+        threads=2; threads_batch=4
       else
-        batch=2048; ubatch=512; threads=2; threads_batch=4
+        batch=512; ubatch=128; threads=2; threads_batch=4
       fi
       ;;
     fastest)
       if [[ "$target" == decision ]]; then
-        threads=4; threads_batch=4
+        threads=4; threads_batch=6
       else
         batch=512; ubatch=128; threads=4; threads_batch=4
       fi
       ;;
     memory-saving)
       case "$target" in
-        text) batch=2048; ubatch=256; threads=4; threads_batch=6 ;;
+        text) batch=512; ubatch=128; threads=4; threads_batch=6 ;;
         omni) ngl=0; batch=1024; ubatch=256; threads=6; threads_batch=6 ;;
         decision) threads=4; threads_batch=4 ;;
       esac
       ;;
   esac
+  fi
+  # MoE expert cache (mainline): GPU-resident LRU of hot experts, used only
+  # for batches <= 32 tokens (decode). 0.95 refers to cache misses only, *not*
+  # CPU load. On a shared-memory APU the win is capacity, not bandwidth: the
+  # BIOS carve-out is RAM the page cache can't use anyway. Verify per machine
+  # with llama.cpp's scripts/moe-cache-tune.py wrapped around 'lfm command
+  # bigmoe', or LFM_BIGMOE_CACHE_MIB=0 for the baseline.
+  if [[ "$target" == littlemoe || "$target" == bigmoe ]]; then
+    local help flags_prefix cache_mib cpu_share reuse ram_cache param val
+    help="$(server_help)"
+    flags_prefix="LFM_${target^^}"
+    # Tunable from a systemd Environment= drop-in, or for direct `lfm serve`.
+    # Never take these overrides from an untrusted config file.
+    for param in CTX NGL BATCH UBATCH THREADS THREADS_BATCH; do
+      local key="${flags_prefix}_$param"
+      val="${!key:-}"
+      [[ -z "$val" ]] && continue
+      [[ "$val" =~ ^[0-9]+$ ]] || { printf 'Invalid %s=%s\n' "$key" "$val" >&2; return 2; }
+      case "$param" in
+        CTX) ctx="$val" ;; NGL) ngl="$val" ;;
+        BATCH) batch="$val" ;; UBATCH) ubatch="$val" ;;
+        THREADS) threads="$val" ;; THREADS_BATCH) threads_batch="$val" ;;
+      esac
+    done
+    local cache_key="${flags_prefix}_CACHE_MIB"
+    local share_key="${flags_prefix}_CPU_SHARE"
+    local reuse_key="${flags_prefix}_CACHE_REUSE"
+    local ram_key="${flags_prefix}_RAM_CACHE_MIB"
+    cache_mib="${!cache_key:-0}"
+    cpu_share="${!share_key:-$([[ "$target" == bigmoe ]] && echo 0.95 || echo 0)}"
+    reuse="${!reuse_key:-0}"
+    ram_cache="${!ram_key:-$([[ "$target" == bigmoe ]] && echo 0 || echo 512)}"
+    if [[ "$cache_mib" == auto ]]; then
+      # Only spend carve-out VRAM that is actually free. A cache that spills
+      # into GTT would take system RAM from the page cache for no net gain.
+      # reserve ~= non-expert weights + KV + compute buffers on the GPU.
+      local reserve_key="${flags_prefix}_GPU_RESERVE_MIB" vram_free reserve
+      reserve="${!reserve_key:-1792}"
+      [[ "$reserve" =~ ^[0-9]+$ ]] || { printf 'Invalid %s=%s\n' "$reserve_key" "$reserve" >&2; return 2; }
+      vram_free="$(vram_free_mib)"
+      cache_mib=$(( vram_free - reserve ))
+      (( cache_mib >= 256 )) || cache_mib=0
+      (( cache_mib <= 4096 )) || cache_mib=4096
+      printf '%s: free VRAM %s MiB - reserve %s MiB -> MoE cache %s MiB\n' \
+        "$target" "$vram_free" "$reserve" "$cache_mib" >&2
+    fi
+    if [[ ! "$cache_mib" =~ ^[0-9]+$ || ! "$reuse" =~ ^[0-9]+$ || ! "$ram_cache" =~ ^[0-9]+$ ]]; then
+      printf '%s cache size/reuse/RAM-cache must be nonnegative integers\n' "$target" >&2
+      return 2
+    fi
+    if [[ "$cache_mib" != 0 ]]; then
+      if server_flag "$help" '--moe-cache-mib'; then
+        perf_args+=(--moe-cache-mib "$cache_mib")
+        if server_flag "$help" '--moe-cache-cpu-share'; then
+          perf_args+=(--moe-cache-cpu-share "$cpu_share")
+        else
+          printf 'Note: %s does not support --moe-cache-cpu-share\n' "$SERVER" >&2
+        fi
+      else
+        printf 'Note: %s does not support --moe-cache-mib; skipping MoE cache\n' "$SERVER" >&2
+      fi
+    fi
+    # Newer server builds have an additional RAM prompt-cache tier (default
+    # can be 8192 MiB). Disable it for the 24B; cap 8B at 512 MiB.
+    # This is separate from slot-level --cache-prompt.
+    if server_flag "$help" '--cache-ram'; then
+      perf_args+=(--cache-ram "$ram_cache")
+    fi
+    if [[ "$reuse" != 0 ]]; then
+      if server_flag "$help" '--cache-reuse'; then
+        perf_args+=(--cache-reuse "$reuse")
+      else
+        printf 'Note: %s does not support --cache-reuse\n' "$SERVER" >&2
+      fi
+    fi
+  fi
+  # Small models: cap the server's RAM prompt cache. Newer llama.cpp defaults
+  # to 8192 MiB, half this machine's RAM, and a 128K-context text slot can
+  # fill it with checkpoints. D1 has no KV, so it needs none.
+  if [[ "$target" != littlemoe && "$target" != bigmoe ]]; then
+    local rc_key="LFM_${target^^}_RAM_CACHE_MIB" rc_default rc
+    case "$target" in text) rc_default=1024 ;; omni) rc_default=256 ;; *) rc_default=0 ;; esac
+    rc="${!rc_key:-$rc_default}"
+    [[ "$rc" =~ ^[0-9]+$ ]] || { printf 'Invalid %s=%s\n' "$rc_key" "$rc" >&2; return 2; }
+    if server_flag "$(server_help)" '--cache-ram'; then perf_args+=(--cache-ram "$rc"); fi
+  fi
+  # Automatic GPU budget (VRAM+GTT, capped, minus current use). Models that do
+  # not fit are demoted instead of failing a Vulkan allocation or squeezing the
+  # desktop: MoE -> partial offload (non-expert layers), small models -> CPU.
+  # Note: 'lfm start all' launches units back to back, so memory a sibling is
+  # still loading may not be counted yet; this is a safety net, not a scheduler.
+  if (( ngl > 0 )) && [[ "${LFM_GPU_FIT:-1}" != 0 ]]; then
+    local gpu_free gpu_need need_key need_default
+    if gpu_free="$(gpu_free_mib)"; then
+      if [[ "$target" == littlemoe || "$target" == bigmoe ]]; then
+        need_key="LFM_${target^^}_GPU_NEED_MIB"
+        if [[ "$target" == bigmoe ]]; then need_default=2560; else need_default=2048; fi
+        gpu_need="${!need_key:-$need_default}"
+      else
+        gpu_need=$(( $(file_mib "$model") + $(file_mib "$projector") + ctx * ${LFM_KV_KB_PER_TOKEN:-4} / 1024 + 512 ))
+      fi
+      printf '%s: GPU budget free %s MiB (cap %s), estimated need %s MiB\n' \
+        "$target" "$gpu_free" "$GPU_CAP_MIB" "$gpu_need" >&2
+      if (( gpu_need > gpu_free )); then
+        if [[ "$target" == littlemoe || "$target" == bigmoe ]]; then
+          printf '%s: not enough free GPU memory; partial offload (-ngl 8)\n' "$target" >&2
+          ngl=8
+        else
+          printf '%s: not enough free GPU memory; running on CPU\n' "$target" >&2
+          ngl=0; batch=1024; ubatch=256; threads=4; threads_batch=6
+        fi
+      fi
+    fi
+  fi
+  # MCP is opt-in per model. Decision never receives MCP tools, and the
+  # persisted scope defaults off. --tools all remains intentionally disabled.
+  mcp_mode="$(selected_mcp)" || return 2
+  if mcp_applies "$mcp_mode" "$target"; then
+    validate_mcp_config || return 1
+    mcp_args=(--mcp-servers-config "$MCP_CONFIG")
+  fi
+  # Explicitly enable the WebUI on text and Omni. If the llama.cpp build
+  # contains no embedded UI, optionally serve prebuilt assets with --path.
+  if [[ "$target" == text || "$target" == omni || "$target" == littlemoe || "$target" == bigmoe ]]; then
+    ui_args=(--webui)
+    ui_path="$(selected_ui_path)"
+    if [[ -n "$ui_path" ]]; then
+      [[ -f "$ui_path/index.html" ]] || { printf 'WebUI assets missing: %s/index.html\n' "$ui_path" >&2; return 1; }
+      ui_args+=(--path "$ui_path")
+    fi
+  fi
   local -a mmproj=() cpu=() cmd
   [[ "$ngl" != 0 ]] || cpu=(--device none --no-kv-offload --no-op-offload)
   [[ -z "$projector" ]] || mmproj=(-mm "$projector")
   [[ "$ngl" != 0 || -z "$projector" ]] || mmproj+=(--no-mmproj-offload)
   cmd=("$SERVER" -m "$model" "${mmproj[@]}" "${cpu[@]}"
-    --host "127.0.0.1,$SOCK_DIR/$target.sock" --port "$port"
-    --alias "lfm-$target" -ngl "$ngl" --fit off -fa "$fa"
+    --host "127.0.0.1,$SOCK_DIR/$socket_target.sock" --port "$port"
+    --alias "$alias" -ngl "$ngl" --fit off -fa "$fa"
     -ctk "$ctk" -ctv "$ctv" -c "$ctx" -b "$batch" -ub "$ubatch"
     -t "$threads" -tb "$threads_batch" -np 1
-    --poll "$poll" --poll-batch "$poll" "${args[@]}")
+    --poll "$poll" --poll-batch "$poll" "${args[@]}" "${perf_args[@]}" "${ui_args[@]}" "${mcp_args[@]}")
   if [[ "${2:-}" == preview ]]; then
     printf '%q ' "${cmd[@]}"; printf '\n'; return
   fi
@@ -191,7 +767,11 @@ serve() {
   if [[ -n "$projector" && ! -s "$projector" ]]; then printf 'Missing projector: %s\n' "$projector" >&2; return 1; fi
   mkdir -p "$SOCK_DIR"
   chmod 0700 "$SOCK_DIR"
-  rm -f "$SOCK_DIR/$target.sock"
+  rm -f "$SOCK_DIR/$socket_target.sock"
+  # llama.cpp tests this variable for *presence*, so never export it as 0.
+  if (( ngl > 0 )) && [[ "${LFM_VK_HOST_MEMORY:-0}" == 1 ]]; then
+    export GGML_VK_PREFER_HOST_MEMORY=1
+  fi
   exec "${cmd[@]}"
 }
 # Assemble Pi's real startup system prompt and active tool schemas with the
@@ -289,16 +869,19 @@ PISDK
 # warmup JSON path via LFM_TEXT_PREWARM_JSON, but no ~/.config path is consulted.
 # If SDK resolution fails, we do not silently claim Pi cache warming succeeded.
 warmup() {
-  local target="$1" port request
+  local target port request
+  target="$(canonical_target "$1")"
   case "$target" in
     text) port=8081 ;;
     omni) port=8082 ;;
     decision) port=8083 ;;
+    littlemoe|bigmoe) port=8080 ;;
     *) usage; return 2 ;;
   esac
   [[ "${LFM_PREWARM:-1}" != 0 ]] || return 0
   local filename_var="LFM_${target^^}_PREWARM_JSON"
   request="${!filename_var:-}"
+  [[ -n "$request" || "$target" != littlemoe ]] || request="${LFM_MOE_PREWARM_JSON:-}"
   local temp_request="" rc=0
   if [[ "$target" == text && "${LFM_PI_AUTO_WARMUP:-1}" != 0 ]]; then
     mkdir -p "$SOCK_DIR"; chmod 0700 "$SOCK_DIR"
@@ -367,7 +950,8 @@ try:
         # Never execute returned tool calls. Bound warmup generation to one token.
         payload.pop('max_completion_tokens', None)
         payload.pop('n_predict', None)
-        payload.update(model='lfm-' + target, stream=False, max_tokens=1,
+        payload.update(model='lfm-moe' if target in ('littlemoe', 'bigmoe') else 'lfm-' + target,
+                       stream=False, max_tokens=1,
                        n=1, cache_prompt=True)
         result = call('/v1/chat/completions', payload, timeout=850)
     print('LFM warmup complete:', target, '(' + kind + ')',
@@ -388,17 +972,29 @@ PYWARM
 # the authoritative context limit is llama.cpp's /props n_ctx.
 doctor() {
   printf 'Active preset: %s\n' "$(selected_preset)"
+  printf 'MCP scope: %s\n' "$(selected_mcp)"
+  local t u
+  if read -r t u < <(gpu_mem_mib); then
+    printf 'GPU memory (VRAM+GTT, cap %s MiB): total %s, used %s, free %s MiB\n' \
+      "$GPU_CAP_MIB" "$t" "$u" "$(( t > u ? t - u : 0 ))"
+  else
+    echo 'GPU memory: amdgpu sysfs not readable; GPU fit check skipped'
+  fi
   python3 - <<'PYDOCTOR'
-import json, urllib.request, urllib.error
+import json, subprocess, urllib.request
 models = [('text', 8081, 'lfm-text', 131072),
           ('omni', 8082, 'lfm-omni', 32768),
           ('decision', 8083, 'lfm-decision', 1024)]
+# Both on-demand modes use the same HTTP port and client-facing model alias.
+for name, ctx in (('littlemoe', 131072), ('bigmoe', 65536)):
+    active = subprocess.run(['systemctl','--user','is-active','--quiet',
+                             f'lfm@{name}.service'], capture_output=True).returncode == 0
+    if active: models.append((name, 8080, 'lfm-moe', ctx))
 client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 def get(port, path):
     req = urllib.request.Request(f'http://127.0.0.1:{port}{path}')
-    with client.open(req, timeout=2.5) as response:
-        return json.load(response)
-print(f'{"model":<9} {"port":<6} {"expected":>9} {"running":>9}  {"server alias":<22} status')
+    with client.open(req, timeout=2.5) as response: return json.load(response)
+print(f'{"model":<11} {"port":<6} {"expected":>9} {"running":>9}  {"server alias":<22} status')
 errors = 0
 for name, port, expected_alias, expected_ctx in models:
     try:
@@ -413,48 +1009,161 @@ for name, port, expected_alias, expected_ctx in models:
         if isinstance(actual_ctx, int) and actual_ctx != expected_ctx: notes.append('CTX MISMATCH')
         if actual_ctx is None: notes.append('ctx unavailable')
         status = 'OK' if not notes else '; '.join(notes)
-        print(f'{name:<9} {port:<6} {expected_ctx:>9} {str(actual_ctx):>9}  {actual_alias:<22} {status}')
+        print(f'{name:<11} {port:<6} {expected_ctx:>9} {str(actual_ctx):>9}  {actual_alias:<22} {status}')
         if 'MISMATCH' in status: errors += 1
     except Exception as exc:
-        print(f'{name:<9} {port:<6} {expected_ctx:>9} {"offline":>9}  {"-":<22} {str(exc)[:65]}')
-        # It is valid to have only some model services active on memory-constrained hosts.
+        print(f'{name:<11} {port:<6} {expected_ctx:>9} {"offline":>9}  {"-":<22} {str(exc)[:65]}')
 if errors:
-    print('Inspect: lfm preset show; lfm command text; lfm command omni')
+    print('Inspect: lfm command text; lfm command littlemoe; lfm command bigmoe')
     raise SystemExit(1)
 PYDOCTOR
 }
-valid_target() {
-  case "$1" in text|omni|decision|all) ;; *) usage; exit 2 ;; esac
+# Grid-search the knobs that matter on this APU, using llama-bench (no server).
+# llama-bench takes one -t for both pp and tg, so threads are swept jointly.
+# Override any axis: LFM_BENCH_NGL, _UB, _T, _PP, _TG, _NOPO. Extra args pass through.
+bench() {
+  local target model bin m
+  target="$(canonical_target "${1:-bigmoe}")"; shift || true
+  case "$target" in
+    littlemoe) model="$(littlemoe_model_path)" ;;
+    bigmoe) model="$(bigmoe_model_path)" ;;
+    *) echo 'bench supports littlemoe or bigmoe' >&2; return 2 ;;
+  esac
+  bin="${LFM_BENCH:-$(dirname -- "$SERVER")/llama-bench}"
+  [[ -x "$bin" ]] || { printf 'Missing llama-bench: %s (set LFM_BENCH)\n' "$bin" >&2; return 1; }
+  [[ -s "$model" ]] || { printf 'Missing %s GGUF: %s\n' "$target" "$model" >&2; return 1; }
+  for m in "${MODELS[@]}" "${MOE_MODELS[@]}" moe; do
+    if unit_active "$m" 2>/dev/null; then echo 'Stop LFM servers first (lfm stop all): they hold the memory.' >&2; return 1; fi
+  done
+  [[ "${LFM_VK_HOST_MEMORY:-0}" != 1 ]] || export GGML_VK_PREFER_HOST_MEMORY=1
+  exec "$bin" -m "$model" -ncmoe 99 -fa 1 -ctk q8_0 -ctv q4_0 -b 512 \
+    -ngl "${LFM_BENCH_NGL:-8,99}" -ub "${LFM_BENCH_UB:-64,128,256}" \
+    -t "${LFM_BENCH_T:-4,6}" -nopo "${LFM_BENCH_NOPO:-0,1}" \
+    -p "${LFM_BENCH_PP:-512}" -n "${LFM_BENCH_TG:-64}" -r 2 "$@"
 }
+valid_target() {
+  case "$1" in text|omni|decision|littlemoe|bigmoe|moe|all) ;; *) usage; exit 2 ;; esac
+}
+# Refuse to launch a MoE profile while something else already owns its port.
+# Otherwise the unit just fails with "address in use" and whatever was already
+# listening (e.g. a separately launched server) keeps answering on that port.
+port_guard() {
+  local port="$1" line pid
+  line="$(ss -ltnpH "( sport = :$port )" 2>/dev/null | head -n1)" || return 0
+  [[ -n "$line" ]] || return 0
+  pid="$(sed -n 's/.*pid=\([0-9]\+\).*/\1/p' <<<"$line")"
+  printf 'Port %s is already in use%s\n' "$port" \
+    "${pid:+ by PID $pid: $(ps -o args= -p "$pid" 2>/dev/null | cut -c1-200)}" >&2
+  return 1
+}
+unit_active() {
+  systemctl --user is-active --quiet "lfm@$1.service"
+}
+# Both MoE profiles are opt-in and mutually exclusive with each other and the
+# ordinary text/omni/decision stack. The systemd conflicts enforce this even
+# for direct starts; this wrapper also validates paths before stopping servers.
 run_for() {
-  local verb="$1" target="$2" m
+  local verb="$1" target m chosen model_file
+  target="$(canonical_target "$2")"
   valid_target "$target"
   local -a targets=("$target")
   [[ "$target" == all ]] && targets=("${MODELS[@]}")
+
+  case "$verb" in
+    enable)
+      if [[ "$target" == littlemoe || "$target" == bigmoe ]]; then
+        echo 'Refusing to enable MoE at login. Use lfm littlemoe or lfm bigmoe.' >&2
+        return 2
+      fi
+      systemctl --user disable lfm@moe.service lfm@littlemoe.service lfm@bigmoe.service >/dev/null 2>&1 || true
+      ;;
+    start|restart)
+      if [[ "$target" == littlemoe || "$target" == bigmoe ]]; then
+        if [[ "$target" == littlemoe ]]; then
+          chosen="$(littlemoe_model_path)"; model_file="$LITTLEMOE_MODEL_FILE"
+        else
+          chosen="$(bigmoe_model_path)"; model_file="$BIGMOE_MODEL_FILE"
+        fi
+        [[ -s "$chosen" ]] || {
+          printf 'Missing %s GGUF: %s\n' "$target" "$chosen" >&2
+          return 1
+        }
+        # Environment overrides are not inherited by the systemd user manager.
+        # Persist an explicit override before service activation.
+        if [[ "$target" == littlemoe && -n "${LFM_LITTLEMOE_MODEL:-${LFM_MOE_MODEL:-}}" ||
+              "$target" == bigmoe && -n "${LFM_BIGMOE_MODEL:-}" ]]; then
+          write_state "$model_file" "$(realpath -- "$chosen")"
+        fi
+        systemctl --user disable lfm@littlemoe.service lfm@bigmoe.service >/dev/null 2>&1 || true
+        for m in "${MODELS[@]}" "${MOE_MODELS[@]}" moe; do
+          [[ "$m" == "$target" && "$verb" == start ]] && continue
+          if unit_active "$m"; then
+            printf 'Stopping %s before exclusive %s launch\n' "$m" "$target"
+            systemctl --user stop "lfm@$m.service" || return
+          fi
+        done
+        unit_active "$target" || port_guard 8080 || return 1
+      else
+        for m in "${MOE_MODELS[@]}" moe; do
+          if unit_active "$m"; then
+            printf 'Stopping %s before starting regular LFM model(s)\n' "$m"
+            systemctl --user stop "lfm@$m.service" || return
+          fi
+        done
+      fi
+      ;;
+  esac
+  # Starting/enabling all means just the normal stack. Stopping/status includes both MoEs.
+  if [[ "$target" == all ]]; then
+    case "$verb" in stop|disable|status) targets+=("${MOE_MODELS[@]}") ;; esac
+  fi
   for m in "${targets[@]}"; do
     if [[ "$verb" == status ]]; then
-      printf '%-9s %-12s http://127.0.0.1:%s %s\n' "$m" "$(systemctl --user is-active "lfm@$m.service" 2>/dev/null || true)" \
-        "$(case "$m" in text) echo 8081;; omni) echo 8082;; decision) echo 8083;; esac)" "$SOCK_DIR/$m.sock"
+      printf '%-11s %-12s http://127.0.0.1:%s %s\n' "$m" "$(systemctl --user is-active "lfm@$m.service" 2>/dev/null || true)" \
+        "$(case "$m" in text) echo 8081;; omni) echo 8082;; decision) echo 8083;; littlemoe|bigmoe) echo 8080;; esac)" \
+        "$SOCK_DIR/$(case "$m" in littlemoe|bigmoe) echo moe;; *) echo "$m";; esac).sock"
     else
       printf '%s %s\n' "$verb" "$m"
-      systemctl --user "$verb" "lfm@$m.service"
+      systemctl --user "$verb" "lfm@$m.service" || return
     fi
   done
+  if [[ "$target" == all && "$verb" == stop ]]; then
+    systemctl --user stop lfm@moe.service >/dev/null 2>&1 || true
+  fi
 }
 command="${1:-}"; target="${2:-all}"
 case "$command" in
   preset|--preset) preset_cli "${2:-show}" ;;
+  mcp) mcp_cli "${2:-show}" "${3:-both}" ;;
+  webui) webui_cli "${2:-show}" "${3:-}" ;;
   setup) setup ;;
+  moe|littlemoe|bigmoe)
+    target="$(canonical_target "$command")"
+    if [[ -n "${2:-}" ]]; then
+      [[ -s "$2" ]] || { printf 'Missing %s GGUF: %s\n' "$target" "$2" >&2; exit 1; }
+      if [[ "$target" == littlemoe ]]; then
+        write_state "$LITTLEMOE_MODEL_FILE" "$(realpath -- "$2")"
+      else
+        write_state "$BIGMOE_MODEL_FILE" "$(realpath -- "$2")"
+      fi
+    fi
+    ensure_setup
+    if [[ -n "${2:-}" ]] && unit_active "$target"; then
+      run_for restart "$target"
+    else
+      run_for start "$target"
+    fi ;;
   warmup) warmup "${2:-text}" ;;
   command) serve "${2:-text}" preview ;;
   doctor) doctor ;;
+  bench) bench "${2:-bigmoe}" "${@:3}" ;;
   serve) serve "${2:?model required}" ;;
   start|stop|restart|status|enable|disable)
-    [[ -f "$SYSTEMD_UNIT" || "$command" == status ]] || setup
+    if [[ "$command" != status ]]; then ensure_setup; fi
     run_for "$command" "$target" ;;
   switch)
     target="${2:-text}"; valid_target "$target"
-    [[ -f "$SYSTEMD_UNIT" ]] || setup
+    ensure_setup
     run_for stop all
     run_for start "$target" ;;
   logs)

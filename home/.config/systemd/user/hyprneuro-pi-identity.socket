@@ -1,0 +1,11 @@
+[Unit]
+Description=Explicit-Connect-only identity admission
+[Socket]
+Accept=no
+ListenStream=/run/user/1000/hn-identity-484e9abe3b33/observe.sock
+SocketMode=0600
+DirectoryMode=0700
+FileDescriptorName=identity-session
+Backlog=1
+RemoveOnStop=yes
+Service=hyprneuro-pi-identity.service

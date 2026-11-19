@@ -114,6 +114,8 @@ hl.bind(mainMod .. " + E", hl.dsp.exec_cmd(fileManager))
 hl.bind(mainMod .. " + D", hl.dsp.exec_cmd(menu))
 hl.bind(mainMod .. " + R", hl.dsp.exec_cmd("uwsm app -- hyprland-run"))
 hl.bind(mainMod .. " + K", hl.dsp.exec_cmd("/home/ron/Projects/Jeevus/build/jeevus-cli toggle"))
+-- Hyprneuro application-aware assistant overlay (toggle bottom-right layer-shell UI)
+hl.bind(mainMod .. " + ALT + H", hl.dsp.exec_cmd("/home/ron/Projects/Hyprneuro/python/.venv/bin/hyprneuro ui toggle"))
 
 -- Window Management
 hl.bind(mainMod .. " + X", hl.dsp.window.close())
@@ -173,7 +175,7 @@ hl.bind(mainMod .. " + GRAVE", fx.toggle_tilde)
 hl.bind(mainMod .. " + SHIFT + GRAVE", hl.dsp.window.move({ workspace = "special:system-monitoring" }))
 
 -- Native, self-contained special-workspace handlers. No external module methods,
--- subprocesses, sleeping, or polling. Cycle occupied monitoring, Pi, and park-N workspaces.
+-- subprocesses, sleeping, or polling. Cycle occupied monitoring, Pi, Hermes, and park-N workspaces.
 local SYSTEM_MONITORING = "special:system-monitoring"
 local MAX_PARKED_WORKSPACES = 90
 
@@ -182,7 +184,7 @@ local MAX_PARKED_WORKSPACES = 90
 local recent_special_workspaces = {}
 
 local function is_managed_special(name)
-    if name == SYSTEM_MONITORING or name == "special:pi" then return true end
+    if name == SYSTEM_MONITORING or name == "special:pi" or name == "special:hermes" then return true end
     if type(name) ~= "string" then return false end
     local n = tonumber(name:match("^special:park%-(%d+)$"))
     return n ~= nil and n >= 1 and n <= MAX_PARKED_WORKSPACES
@@ -213,13 +215,15 @@ end
 
 local function occupied_special_workspaces()
     local parked = {}
-    local monitoring, pi = false, false
+    local monitoring, pi, hermes = false, false, false
     for _, window in ipairs(hl.get_windows()) do
         local name = special_workspace_name(window.workspace)
         if name == SYSTEM_MONITORING then
             monitoring = true
         elseif name == "special:pi" then
             pi = true
+        elseif name == "special:hermes" then
+            hermes = true
         elseif name then
             local number = tonumber(name:match("^special:park%-(%d+)$"))
             if number and number >= 1 and number <= MAX_PARKED_WORKSPACES then
@@ -227,7 +231,7 @@ local function occupied_special_workspaces()
             end
         end
     end
-    return parked, monitoring, pi
+    return parked, monitoring, pi, hermes
 end
 
 -- Hyprland reports special workspace opening here. A nil workspace denotes
@@ -254,12 +258,13 @@ remember_special(last_visible_special)
 -- window closed), use the next known occupied workspace; fall back to the
 -- highest parked slot, and finally the original system-monitoring workspace.
 toggle_recent_special_workspace = function()
-    local parked, monitoring, pi = occupied_special_workspaces()
+    local parked, monitoring, pi, hermes = occupied_special_workspaces()
     local active = special_workspace_name(hl.get_active_special_workspace())
 
     local function occupied(name)
         if name == SYSTEM_MONITORING then return monitoring end
         if name == "special:pi" then return pi end
+        if name == "special:hermes" then return hermes end
         if type(name) ~= "string" then return false end
         local n = tonumber(name:match("^special:park%-(%d+)$"))
         return n ~= nil and parked[n] == true
@@ -323,13 +328,16 @@ cycle_special_workspaces = function()
         return
     end
 
-    local parked, monitoring, pi = occupied_special_workspaces()
+    local parked, monitoring, pi, hermes = occupied_special_workspaces()
     local names = {}
     if monitoring then
         names[#names + 1] = SYSTEM_MONITORING
     end
     if pi then
         names[#names + 1] = "special:pi"
+    end
+    if hermes then
+        names[#names + 1] = "special:hermes"
     end
     for number = 1, MAX_PARKED_WORKSPACES do
         if parked[number] then
@@ -420,6 +428,15 @@ hl.bind(mainMod .. " + F5", run_in_ws(5, "gimp"))
 hl.bind(mainMod .. " + F6", run_in_ws(6, "vmware"))
 hl.bind(mainMod .. " + F7", run_in_ws(7, "libreoffice --writer"))
 hl.bind(mainMod .. " + F8", run_in_ws(8, "env GTK_THEME=Adwaita:dark prusa-slicer"))
+hl.bind(mainMod .. " + SHIFT + F12", function()
+    local active = special_workspace_name(hl.get_active_special_workspace())
+    if active ~= "special:hermes" then
+        hl.dispatch(hl.dsp.workspace.toggle_special("hermes"))
+    end
+    if #hl.get_windows({ class = "com.nousresearch.hermes" }) == 0 then
+        hl.dispatch(hl.dsp.exec_cmd("uwsm app -- gtk-launch com.nousresearch.hermes"))
+    end
+end)
 hl.bind(mainMod .. " + F12", function()
     local active = special_workspace_name(hl.get_active_special_workspace())
     if active ~= "special:pi" then

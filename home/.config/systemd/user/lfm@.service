@@ -5,7 +5,6 @@ After=default.target
 [Service]
 Type=simple
 ExecStart=%h/.bin/lfm serve %i
-ExecStartPost=-%h/.bin/lfm warmup %i
 TimeoutStartSec=1200
 Restart=on-failure
 RestartSec=2

@@ -1,0 +1,22 @@
+[Unit]
+Description=Hyprneuro finite explicit identity observer
+[Service]
+Type=exec
+Restart=no
+RuntimeMaxSec=7200
+TimeoutStopSec=2
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=no
+PrivateUsers=no
+RestrictAddressFamilies=AF_UNIX
+Environment=
+Environment=HOME=/home/ron
+Environment=XDG_STATE_HOME=/home/ron/.local/state
+Environment=XDG_CONFIG_HOME=/home/ron/.config
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=/home/ron/Workspace/hn-boundary-18aef68-04/launch-root/bootstrap.env
+LoadCredential=main-root-sha:/home/ron/Workspace/hn-boundary-18aef68-04/launch-root/MAIN-root.sha256
+ExecStart=/home/ron/Projects/Hyprneuro/python/.venv/bin/python -I /home/ron/Workspace/hn-boundary-18aef68-04/source/python/src/hyprneuro/identity_entry.py helper --root-record /home/ron/Workspace/hn-boundary-18aef68-04/launch-root/launch-root.json --generation 484e9abe3b334b8c8628df2966394ce8

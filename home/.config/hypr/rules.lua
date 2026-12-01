@@ -5,7 +5,6 @@
 local fx = __require("functions")
 
 -- Global Modifiers
-hl.window_rule({ match = { float = true }, border_size = 0 })
 hl.window_rule({ name = "suppress-maximize-events", match = { class = ".*" }, suppress_event = "maximize" })
 hl.window_rule({
     name = "fix-xwayland-drags",
@@ -49,7 +48,6 @@ local workspace_rules = {
     { ws = "8",                  class = "^(PrusaSlicer)$" },
     { ws = "special:system-monitoring", class = "^(scratchpad)$" },
     { ws = "special:pi", class = "^(pi-terminal)$" },
-    { ws = "special:hermes", class = "^(com\\.nousresearch\\.hermes)$" },
 }
 
 for _, rule in ipairs(workspace_rules) do
@@ -58,7 +56,7 @@ end
 
 -- Floating Apps
 hl.window_rule({
-    match = { class = "^(dunst|btop|galculator|nwg-look|catfish|org\\.pwmt\\.zathura|localsend|nm-connection-editor|com.moonlight_stream.Moonlight|super-enter|nmtui|org\\.pulseaudio\\.pavucontrol|imv|tnywfi.py|tnywfi)$" },
+    match = { class = "^(dunst|btop|galculator|nwg-look|catfish|org\\.pwmt\\.zathura|localsend|nm-connection-editor|com.moonlight_stream.Moonlight|super-enter|imv|tnywfi.py)$" },
     float = true,
 })
 

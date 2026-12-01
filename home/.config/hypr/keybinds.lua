@@ -8,7 +8,6 @@ local menu        = "uwsm app -- walker"
 local fx          = __require("functions")
 
 -- Declared here so gesture handlers can reference the implementation below.
-local toggle_recent_special_workspace
 local cycle_special_workspaces
 local last_visible_special
 
@@ -113,7 +112,6 @@ hl.bind(mainMod .. " + SHIFT + RETURN", hl.dsp.exec_cmd("uwsm app -- kitty --cla
 hl.bind(mainMod .. " + E", hl.dsp.exec_cmd(fileManager))
 hl.bind(mainMod .. " + D", hl.dsp.exec_cmd(menu))
 hl.bind(mainMod .. " + R", hl.dsp.exec_cmd("uwsm app -- hyprland-run"))
-hl.bind(mainMod .. " + K", hl.dsp.exec_cmd("/home/ron/Projects/Jeevus/build/jeevus-cli toggle"))
 -- Hyprneuro application-aware assistant overlay (toggle bottom-right layer-shell UI)
 hl.bind(mainMod .. " + ALT + H", hl.dsp.exec_cmd("/home/ron/Projects/Hyprneuro/python/.venv/bin/hyprneuro ui toggle"))
 
@@ -131,10 +129,11 @@ hl.bind(mainMod .. " + CTRL + SPACE", fx.focus_other_mode)
 hl.bind(mainMod .. " + U", fx.focus_urgent_or_last)
 
 -- Layout Toggle
-local current_layout = "dwindle"
 hl.bind(mainMod .. " + J", function()
-    current_layout = (current_layout == "master") and "dwindle" or "master"
-    hl.dispatch(hl.dsp.exec_cmd("hyprctl keyword general:layout " .. current_layout))
+    -- Read the live compositor value, not a Lua variable reset on config reload.
+    local current_layout = hl.get_config("general.layout")
+    local next_layout = current_layout == "master" and "dwindle" or "master"
+    hl.config({ general = { layout = next_layout } })
 end)
 
 -- Window Focus & Movement
@@ -147,6 +146,12 @@ hl.bind(mainMod .. " + SHIFT + left", hl.dsp.window.move({ direction = "left" })
 hl.bind(mainMod .. " + SHIFT + right", hl.dsp.window.move({ direction = "right" }))
 hl.bind(mainMod .. " + SHIFT + up", hl.dsp.window.move({ direction = "up" }))
 hl.bind(mainMod .. " + SHIFT + down", hl.dsp.window.move({ direction = "down" }))
+
+-- Keyboard resizing: 30 logical pixels per repeat, horizontal/vertical axes.
+hl.bind(mainMod .. " + CTRL + left", hl.dsp.window.resize({ x = -30, y = 0, relative = true }), { repeating = true })
+hl.bind(mainMod .. " + CTRL + right", hl.dsp.window.resize({ x = 30, y = 0, relative = true }), { repeating = true })
+hl.bind(mainMod .. " + CTRL + up", hl.dsp.window.resize({ x = 0, y = -30, relative = true }), { repeating = true })
+hl.bind(mainMod .. " + CTRL + down", hl.dsp.window.resize({ x = 0, y = 30, relative = true }), { repeating = true })
 
 hl.bind(mainMod .. " + SLASH", hl.dsp.layout("togglesplit"))
 
@@ -175,7 +180,7 @@ hl.bind(mainMod .. " + GRAVE", fx.toggle_tilde)
 hl.bind(mainMod .. " + SHIFT + GRAVE", hl.dsp.window.move({ workspace = "special:system-monitoring" }))
 
 -- Native, self-contained special-workspace handlers. No external module methods,
--- subprocesses, sleeping, or polling. Cycle occupied monitoring, Pi, Hermes, and park-N workspaces.
+-- subprocesses, sleeping, or polling. Cycle occupied monitoring, Pi, and park-N workspaces.
 local SYSTEM_MONITORING = "special:system-monitoring"
 local MAX_PARKED_WORKSPACES = 90
 
@@ -184,7 +189,7 @@ local MAX_PARKED_WORKSPACES = 90
 local recent_special_workspaces = {}
 
 local function is_managed_special(name)
-    if name == SYSTEM_MONITORING or name == "special:pi" or name == "special:hermes" then return true end
+    if name == SYSTEM_MONITORING or name == "special:pi" then return true end
     if type(name) ~= "string" then return false end
     local n = tonumber(name:match("^special:park%-(%d+)$"))
     return n ~= nil and n >= 1 and n <= MAX_PARKED_WORKSPACES
@@ -203,27 +208,17 @@ local function remember_special(name)
     end
 end
 
-local function special_workspace_name(workspace)
-    if not workspace then return nil end
-    local name = workspace.addressable_name or workspace.name
-    if type(name) ~= "string" then return nil end
-    if workspace.special and name:sub(1, 8) ~= "special:" then
-        return "special:" .. name
-    end
-    return name
-end
+local special_workspace_name = fx.special_workspace_name
 
 local function occupied_special_workspaces()
     local parked = {}
-    local monitoring, pi, hermes = false, false, false
+    local monitoring, pi = false, false
     for _, window in ipairs(hl.get_windows()) do
         local name = special_workspace_name(window.workspace)
         if name == SYSTEM_MONITORING then
             monitoring = true
         elseif name == "special:pi" then
             pi = true
-        elseif name == "special:hermes" then
-            hermes = true
         elseif name then
             local number = tonumber(name:match("^special:park%-(%d+)$"))
             if number and number >= 1 and number <= MAX_PARKED_WORKSPACES then
@@ -231,7 +226,7 @@ local function occupied_special_workspaces()
             end
         end
     end
-    return parked, monitoring, pi, hermes
+    return parked, monitoring, pi
 end
 
 -- Hyprland reports special workspace opening here. A nil workspace denotes
@@ -254,55 +249,6 @@ end)
 last_visible_special = special_workspace_name(hl.get_active_special_workspace())
 remember_special(last_visible_special)
 
--- Swipe down to toggle the last used/parked workspace. When stale (its last
--- window closed), use the next known occupied workspace; fall back to the
--- highest parked slot, and finally the original system-monitoring workspace.
-toggle_recent_special_workspace = function()
-    local parked, monitoring, pi, hermes = occupied_special_workspaces()
-    local active = special_workspace_name(hl.get_active_special_workspace())
-
-    local function occupied(name)
-        if name == SYSTEM_MONITORING then return monitoring end
-        if name == "special:pi" then return pi end
-        if name == "special:hermes" then return hermes end
-        if type(name) ~= "string" then return false end
-        local n = tonumber(name:match("^special:park%-(%d+)$"))
-        return n ~= nil and parked[n] == true
-    end
-
-    local target
-    for _, name in ipairs(recent_special_workspaces) do
-        if occupied(name) then
-            target = name
-            break
-        end
-    end
-    if not target and occupied(active) then target = active end
-    if not target then
-        for n = MAX_PARKED_WORKSPACES, 1, -1 do
-            if parked[n] then
-                target = "special:park-" .. n
-                break
-            end
-        end
-    end
-    if not target then target = SYSTEM_MONITORING end
-
-    -- A second swipe hides the currently displayed target.
-    if active == target then
-        hl.dispatch(hl.dsp.workspace.toggle_special(target:sub(9)))
-        return
-    end
-
-    -- Switch specials explicitly so the gesture works even if another special
-    -- workspace is already open on this monitor.
-    if active and active:sub(1, 8) == "special:" then
-        hl.dispatch(hl.dsp.workspace.toggle_special(active:sub(9)))
-    end
-    remember_special(target)
-    hl.dispatch(hl.dsp.workspace.toggle_special(target:sub(9)))
-end
-
 local function park_active_window()
     local window = hl.get_active_window()
     if not window then return end
@@ -323,21 +269,25 @@ local function park_active_window()
 end
 
 cycle_special_workspaces = function()
-    if not hl.get_active_special_workspace() and last_visible_special then
+    local parked, monitoring, pi = occupied_special_workspaces()
+    -- A former workspace may now be empty. Never restore it on that basis alone.
+    local function occupied(name)
+        if name == SYSTEM_MONITORING then return monitoring end
+        if name == "special:pi" then return pi end
+        if type(name) ~= "string" then return false end
+        local n = tonumber(name:match("^special:park%-(%d+)$"))
+        return n ~= nil and parked[n] == true
+    end
+    if not hl.get_active_special_workspace() and occupied(last_visible_special) then
         hl.dispatch(hl.dsp.workspace.toggle_special(last_visible_special:sub(9)))
         return
     end
-
-    local parked, monitoring, pi, hermes = occupied_special_workspaces()
     local names = {}
     if monitoring then
         names[#names + 1] = SYSTEM_MONITORING
     end
     if pi then
         names[#names + 1] = "special:pi"
-    end
-    if hermes then
-        names[#names + 1] = "special:hermes"
     end
     for number = 1, MAX_PARKED_WORKSPACES do
         if parked[number] then
@@ -395,13 +345,13 @@ hl.bind(mainMod .. " + CTRL + B", fx.toggle_performance_mode)
 -- Hardware & Media
 hl.bind("XF86AudioRaiseVolume", hl.dsp.exec_cmd("pamixer -i 5"), { locked = true, repeating = true })
 hl.bind("XF86AudioLowerVolume", hl.dsp.exec_cmd("pamixer -d 5"), { locked = true, repeating = true })
-hl.bind("XF86AudioMute", hl.dsp.exec_cmd("pamixer -t"), { locked = true, repeating = true })
-hl.bind("XF86AudioMicMute", hl.dsp.exec_cmd("pactl set-source-mute 0 toggle"), { locked = true, repeating = true })
+hl.bind("XF86AudioMute", hl.dsp.exec_cmd("pamixer -t"), { locked = true })
+hl.bind("XF86AudioMicMute", hl.dsp.exec_cmd("pactl set-source-mute @DEFAULT_SOURCE@ toggle"), { locked = true })
 hl.bind("XF86MonBrightnessUp", hl.dsp.exec_cmd("brightnessctl set 5%+"), { locked = true, repeating = true })
 hl.bind("XF86MonBrightnessDown", hl.dsp.exec_cmd("brightnessctl set 5%-"), { locked = true, repeating = true })
 hl.bind("XF86Display", hl.dsp.exec_cmd("uwsm app -- nwg-displays"))
 hl.bind("XF86Favorites", hl.dsp.exec_cmd("uwsm app -- localsend"))
-hl.bind(mainMod .. " + B", hl.dsp.exec_cmd("pkill -SIGUSR1 '^waybar$'"))
+hl.bind(mainMod .. " + B", fx.toggle_waybar)
 
 -- Screenshots
 hl.bind("PRINT", hl.dsp.exec_cmd("uwsm app -- grimblast save screen"))
@@ -428,22 +378,25 @@ hl.bind(mainMod .. " + F5", run_in_ws(5, "gimp"))
 hl.bind(mainMod .. " + F6", run_in_ws(6, "vmware"))
 hl.bind(mainMod .. " + F7", run_in_ws(7, "libreoffice --writer"))
 hl.bind(mainMod .. " + F8", run_in_ws(8, "env GTK_THEME=Adwaita:dark prusa-slicer"))
-hl.bind(mainMod .. " + SHIFT + F12", function()
+local function toggle_app_special(workspace_name, window_class, launch_command)
+    local target = "special:" .. workspace_name
     local active = special_workspace_name(hl.get_active_special_workspace())
-    if active ~= "special:hermes" then
-        hl.dispatch(hl.dsp.workspace.toggle_special("hermes"))
+    -- Toggle the active workspace off; do not respawn the app when hiding it.
+    if active == target then
+        hl.dispatch(hl.dsp.workspace.toggle_special(workspace_name))
+        return
     end
-    if #hl.get_windows({ class = "com.nousresearch.hermes" }) == 0 then
-        hl.dispatch(hl.dsp.exec_cmd("uwsm app -- gtk-launch com.nousresearch.hermes"))
+    -- Only one managed special should be visible on this monitor.
+    if active and active:sub(1, 8) == "special:" then
+        hl.dispatch(hl.dsp.workspace.toggle_special(active:sub(9)))
     end
-end)
+    hl.dispatch(hl.dsp.workspace.toggle_special(workspace_name))
+    if #hl.get_windows({ class = window_class }) == 0 then
+        hl.dispatch(hl.dsp.exec_cmd(launch_command))
+    end
+end
+
 hl.bind(mainMod .. " + F12", function()
-    local active = special_workspace_name(hl.get_active_special_workspace())
-    if active ~= "special:pi" then
-        hl.dispatch(hl.dsp.workspace.toggle_special("pi"))
-    end
-    if #hl.get_windows({ class = "pi-terminal" }) == 0 then
-        hl.dispatch(hl.dsp.exec_cmd("uwsm app -- kitty -1 --class pi-terminal -e tmux new-session -A -s pi -c /home/ron /home/ron/.pi/agent/bin/pi"))
-    end
+    toggle_app_special("pi", "pi-terminal", "uwsm app -- kitty -1 --class pi-terminal -e tmux new-session -A -s pi -c /home/ron /home/ron/.pi/agent/bin/pi")
 end)
 

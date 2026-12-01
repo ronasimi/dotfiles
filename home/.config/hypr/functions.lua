@@ -46,26 +46,46 @@ end
 ---------------------------------
 
 local is_waybar_visible = false
+local manual_waybar_zone = nil
+
+local function cursor_waybar_zone()
+    local pos = hl.get_cursor_pos()
+    if not pos then return nil end
+    local mon = hl.get_monitor_at_cursor()
+    local y = pos.y - ((mon and mon.y) or 0)
+    if y <= EDGE_GAP * 2 then return "edge" end
+    if y > WAYBAR_HEIGHT then return "outside" end
+    return "bar"
+end
+
+-- All in-config visibility changes pass through this one state transition.
+-- Assumes Waybar starts hidden as in the original edge-autohide setup.
+local function set_waybar_visible(visible)
+    if is_waybar_visible == visible then return end
+    is_waybar_visible = visible
+    hl.dispatch(hl.dsp.exec_cmd("pkill -SIGUSR1 '^waybar$'"))
+end
+
+function M.toggle_waybar()
+    set_waybar_visible(not is_waybar_visible)
+    -- A manual toggle should not be immediately undone by the 150 ms timer.
+    -- Return to automatic behavior once the cursor crosses a zone boundary.
+    manual_waybar_zone = cursor_waybar_zone()
+end
 
 -- Show when entering the upper edge; hide after leaving the bar's 36px region.
 -- Keep a reference to the timer for the lifetime of this module.
 M._waybar_hover_timer = hl.timer(function()
-    local pos = hl.get_cursor_pos()
-    if not pos then
-        return
+    local zone = cursor_waybar_zone()
+    if not zone then return end
+    if manual_waybar_zone then
+        if zone == manual_waybar_zone then return end
+        manual_waybar_zone = nil
     end
-
-    -- Use monitor-local Y so edge reveal also works with vertically offset
-    -- multi-monitor layouts.
-    local mon = hl.get_monitor_at_cursor()
-    local local_y = pos.y - ((mon and mon.y) or 0)
-
-    if local_y <= (EDGE_GAP * 2) and not is_waybar_visible then
-        is_waybar_visible = true
-        hl.dispatch(hl.dsp.exec_cmd("pkill -SIGUSR1 '^waybar$'"))
-    elseif local_y > WAYBAR_HEIGHT and is_waybar_visible then
-        is_waybar_visible = false
-        hl.dispatch(hl.dsp.exec_cmd("pkill -SIGUSR1 '^waybar$'"))
+    if zone == "edge" then
+        set_waybar_visible(true)
+    elseif zone == "outside" then
+        set_waybar_visible(false)
     end
 end, { timeout = 150, type = "repeat" })
 
@@ -276,6 +296,7 @@ hl.on("config.reloaded", schedule_utility_reflow)
 ------------------------------------------------------------
 
 local split_preview_active = false
+local border_snapshot = nil
 
 function M.reset_border_state()
     if not split_preview_active then
@@ -283,12 +304,15 @@ function M.reset_border_state()
     end
 
     split_preview_active = false
-    hl.config({
-        general = {
-            border_size = 0,
-            col = { active_border = "rgba(00000000)" },
-        }
-    })
+    if border_snapshot then
+        hl.config({
+            general = {
+                border_size = border_snapshot.size,
+                col = { active_border = border_snapshot.color },
+            }
+        })
+        border_snapshot = nil
+    end
 end
 
 function M.preselect_with_border(direction, angle)
@@ -298,6 +322,12 @@ function M.preselect_with_border(direction, angle)
     end
 
     hl.dispatch(hl.dsp.layout("preselect " .. direction))
+    if not split_preview_active then
+        border_snapshot = {
+            size = hl.get_config("general.border_size"),
+            color = hl.get_config("general.col.active_border"),
+        }
+    end
     split_preview_active = true
 
     hl.config({
@@ -332,22 +362,27 @@ hl.on("workspace.active", M.reset_border_state)
 -- follows a completed drag) with a safety timeout as a backstop.
 local drag_config_active = false
 local drag_safety_timer = nil
+local drag_snapshot = nil
 
 local function reset_drag_config()
     if not drag_config_active then return end
     drag_config_active = false
-    hl.config({
-        dwindle = {
-            smart_split = false,
-            precise_mouse_move = false,
-        }
-    })
-    if drag_safety_timer then
-        drag_safety_timer = nil
+    if drag_snapshot then
+        hl.config({ dwindle = {
+            smart_split = drag_snapshot.smart_split,
+            precise_mouse_move = drag_snapshot.precise_mouse_move,
+        } })
+        drag_snapshot = nil
     end
+    drag_safety_timer = nil
 end
 
 function M.tiled_drag()
+    if drag_config_active then return end
+    drag_snapshot = {
+        smart_split = hl.get_config("dwindle.smart_split"),
+        precise_mouse_move = hl.get_config("dwindle.precise_mouse_move"),
+    }
     drag_config_active = true
     hl.config({
         dwindle = {
@@ -456,6 +491,7 @@ local function special_workspace_name(workspace)
     end
     return name
 end
+M.special_workspace_name = special_workspace_name
 
 -------------------------------------------
 ---- TILDE SCRATCHPAD                  ----

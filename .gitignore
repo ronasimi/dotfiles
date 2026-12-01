@@ -5,6 +5,7 @@
 *.before-*
 
 # Sensitive / credentials
+home/.zsh-secrets
 home/.pi/agent/auth.json
 home/.pi/agent/provider-keys.json
 home/.pi/agent/mcp-cache.json

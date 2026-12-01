@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# Decisive: LFM3-1.7B-Decisive text model on port 8081 (mutually exclusive with lfm text).
+# Reuses lfm serve text with LFM_TEXT_MODEL override; Omni via existing lfm@omni.service.
+set -euo pipefail
+
+MODEL_DIR="$HOME/.models/decisive"
+MODEL_FILE="$MODEL_DIR/LFM3-1.7B-Decisive-wG16-Q4_K_M.gguf"
+UNIT="decisive.service"
+LFM_UNIT="lfm@text.service"
+OMNI_UNIT="lfm@omni.service"
+
+usage() {
+  cat <<'USAGE'
+Usage: decisive [start|stop|status|logs]
+
+  start   Stop lfm text (port 8081 conflict), start decisive + ensure Omni running.
+  stop    Stop decisive (port 8081 freed for lfm text).
+  status  Show decisive and Omni service status.
+  logs    Show recent decisive service logs.
+
+Decisive uses identical settings to lfm text (alias lfm-text, socket text.sock,
+port 8081, same sampling/context/threads). Only the model file differs:
+  ~/.models/decisive/LFM3-1.7B-Decisive-wG16-Q4_K_M.gguf
+USAGE
+}
+
+check_model() {
+  [[ -s "$MODEL_FILE" ]] || { printf 'Missing model: %s\n' "$MODEL_FILE" >&2; return 1; }
+}
+
+cmd_start() {
+  check_model
+  # Install the unit if not present.
+  if [[ ! -f "$HOME/.config/systemd/user/$UNIT" ]]; then
+    printf 'Installing %s\n' "$UNIT"
+    mkdir -p "$HOME/.config/systemd/user"
+    cat > "$HOME/.config/systemd/user/$UNIT" <<UNIT
+[Unit]
+Description=Decisive LFM3-1.7B text model server (llama.cpp)
+After=default.target lfm@text.service
+Conflicts=lfm@text.service
+
+[Service]
+Type=simple
+Environment=LFM_TEXT_MODEL=%h/.models/decisive/LFM3-1.7B-Decisive-wG16-Q4_K_M.gguf
+ExecStart=%h/.bin/lfm serve text
+TimeoutStartSec=1200
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target
+UNIT
+    # Inherit the same host-protection drop-in as lfm.
+    mkdir -p "$HOME/.config/systemd/user/$UNIT.d"
+    cat > "$HOME/.config/systemd/user/$UNIT.d/20-host.conf" <<'HOST'
+[Service]
+Nice=6
+CPUSchedulingPolicy=batch
+CPUWeight=60
+HOST
+    systemctl --user daemon-reload
+  fi
+  # Start decisive (systemd Conflicts stops lfm@text automatically).
+  printf 'Starting %s\n' "$UNIT"
+  systemctl --user start "$UNIT" || return 1
+  # Ensure Omni is running (reuse existing lfm omni service).
+  if ! systemctl --user is-active --quiet "$OMNI_UNIT"; then
+    printf 'Starting %s\n' "$OMNI_UNIT"
+    systemctl --user start "$OMNI_UNIT" || return 1
+  fi
+  printf 'Decisive started. Text: http://127.0.0.1:8081/  Omni: http://127.0.0.1:8082/\n'
+}
+
+cmd_stop() {
+  systemctl --user stop "$UNIT" 2>/dev/null || true
+  printf 'Decisive stopped.\n'
+}
+
+cmd_status() {
+  printf '%-12s %-12s %s\n' "service" "state" "endpoint"
+  printf '%-12s %-12s %s\n' "decisive" \
+    "$(systemctl --user is-active "$UNIT" 2>/dev/null || echo inactive)" \
+    "http://127.0.0.1:8081/"
+  printf '%-12s %-12s %s\n' "omni" \
+    "$(systemctl --user is-active "$OMNI_UNIT" 2>/dev/null || echo inactive)" \
+    "http://127.0.0.1:8082/"
+  printf '%-12s %-12s %s\n' "lfm-text" \
+    "$(systemctl --user is-active "$LFM_UNIT" 2>/dev/null || echo inactive)" \
+    "(conflicts with decisive)"
+}
+
+cmd_logs() {
+  journalctl --user -u "$UNIT" -n 100 --no-pager
+}
+
+case "${1:-start}" in
+  start) cmd_start ;;
+  stop) cmd_stop ;;
+  status) cmd_status ;;
+  logs) cmd_logs ;;
+  --help|-h|help|'') usage ;;
+  *) usage; exit 2 ;;
+esac

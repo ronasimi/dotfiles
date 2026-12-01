@@ -1,0 +1,17 @@
+[Unit]
+Description=LFM router: text (Vulkan) startup; Omni (CPU) on demand
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.bin/lfm-ablit serve
+Restart=on-failure
+RestartSec=3
+TimeoutStartSec=1200
+TimeoutStopSec=30
+Nice=6
+CPUSchedulingPolicy=batch
+CPUWeight=60
+
+[Install]
+WantedBy=default.target

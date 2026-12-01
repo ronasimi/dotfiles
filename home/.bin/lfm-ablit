@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+# LFM3 text (Vulkan) starts loaded; Omni (CPU) loads on demand on router port 8080.
+# Independent of BigMoE on Edge. No MoE model management.
+set -euo pipefail
+SERVER="${LFM_SERVER:-/usr/local/bin/llama-server}"
+MODEL_DIR="${LFM_MODEL_DIR:-$HOME/.models}"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/lfm-ablit"
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/lfm-ablit"
+UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+UNIT="$UNIT_DIR/lfm-ablit.service"
+PRESETS="$CONFIG/models.ini"
+MCP_CONFIG="${LFM_MCP_CONFIG:-$HOME/.config/llama-google-mcp/mcp.json}"
+PRESET_FILE="$STATE/router-preset"
+MCP_FILE="$STATE/mcp"
+WEBUI_FILE="$STATE/ui-path"
+PORT="${LFM_PORT:-8080}"
+MODELS=(text omni)
+usage() {
+  cat <<'HELP'
+Usage: lfm-ablit setup [--enable]       Recreate the single lfm-ablit.service and models.ini
+       lfm-ablit start|stop|restart|status|enable|disable [all]
+       lfm-ablit preset [show|list|fastest|balanced|memory-saving]
+       lfm-ablit mcp [show|off|text|omni|both|on]
+       lfm-ablit webui [show|check|open|path [DIR|off]]
+       lfm-ablit command                  Print router launch command
+       lfm-ablit serve                    Run router in foreground (systemd entrypoint)
+       lfm-ablit load|unload [text|omni]
+       lfm-ablit doctor|logs|models|warmup [text|omni]
+
+All models share http://127.0.0.1:8080/v1. Only text loads on startup.
+Router IDs: lfm-text, lfm-omni.
+Default preset: fastest. Text uses benchmarked Vulkan 512/128; Omni CPU 1024/256 (unbenchmarked on CPU).
+Model-specific overrides: LFM_TEXT_MODEL, LFM_OMNI_MODEL,
+LFM_OMNI_MMPROJ.
+Changes to preset, MCP or WebUI settings regenerate models.ini and restart
+an active router. Only Text is configured for startup residency; Omni autoloads on request.
+No MoE profiles, launcher, or services are installed by this script.
+HELP
+}
+write_state() { mkdir -p "$STATE"; chmod 700 "$STATE"; printf '%s\n' "$2" > "$1"; chmod 600 "$1"; }
+read_state() { local value="$2"; if [[ -s "$1" ]]; then IFS= read -r value < "$1" || true; fi; printf '%s\n' "$value"; }
+preset() { read_state "$PRESET_FILE" fastest; }
+mcp() { read_state "$MCP_FILE" off; }
+webui_path() { read_state "$WEBUI_FILE" off; }
+check_choice() { case "$1" in fastest|balanced|memory-saving) ;; *) echo "Invalid preset: $1" >&2; return 2;; esac; }
+check_mcp() { case "$1" in off|text|omni|both) ;; *) echo "Invalid MCP scope: $1" >&2; return 2;; esac; }
+check_requirements() {
+  [[ -x "$SERVER" ]] || { echo "Missing executable: $SERVER" >&2; return 1; }
+  SERVER_HELP="$($SERVER --help 2>&1 || true)"
+  local help="$SERVER_HELP"
+  for arg in --models-preset --models-max --models-autoload; do
+    [[ "$help" == *"$arg"* ]] || { echo "Your llama-server lacks $arg; update llama.cpp." >&2; return 1; }
+  done
+}
+model_path() {
+  case "$1" in
+    text) printf '%s\n' "${LFM_TEXT_MODEL:-$MODEL_DIR/text-ablit/LFM3-1.7B-abliterated-Mix-8bit.gguf}" ;;
+    omni) printf '%s\n' "${LFM_OMNI_MODEL:-$MODEL_DIR/omni/LFM3-Omni-2B-Q4_K_M.gguf}" ;;
+  esac
+}
+projector_path() {
+  case "$1" in
+    omni) printf '%s\n' "${LFM_OMNI_MMPROJ:-$MODEL_DIR/omni/mmproj-LFM3-Omni-2B-Q4_K_M.gguf}" ;;
+  esac
+}
+# Only optional flags the locally installed binary understands are emitted.
+has_flag() { [[ "$SERVER_HELP" == *"$1"* ]]; }
+model_options() {
+  local model="$1" choice="$2" ngl=99 batch=512 ubatch=128 threads=4 threads_batch=4 cache=0
+  case "$model" in
+    text) cache="${LFM_TEXT_RAM_CACHE_MIB:-1024}" ;;
+    omni) ngl=0; batch=1024; ubatch=256; threads=6; threads_batch=6; cache="${LFM_OMNI_RAM_CACHE_MIB:-256}" ;;
+  esac
+  case "$choice" in
+    fastest) : ;;
+    balanced)
+      case "$model" in
+        text) threads=2; threads_batch=4 ;;
+        omni) threads=4; threads_batch=4 ;;
+      esac ;;
+    memory-saving)
+      case "$model" in
+        text) threads=4; threads_batch=6 ;;
+        omni) ngl=0; batch=1024; ubatch=256; threads=6; threads_batch=6 ;;
+      esac ;;
+  esac
+  cat <<INI
+n-gpu-layers = $ngl
+fit = false
+flash-attn = on
+cache-type-k = q8_0
+cache-type-v = q4_0
+batch-size = $batch
+ubatch-size = $ubatch
+threads = $threads
+threads-batch = $threads_batch
+parallel = 1
+poll = 0
+poll-batch = 0
+INI
+  if [[ "$ngl" == 0 ]]; then
+    printf 'device = none\nno-kv-offload = true\nno-op-offload = true\nno-mmproj-offload = true\n'
+  fi
+  if has_flag --cache-ram; then printf 'cache-ram = %s\n' "$cache"; fi
+}
+validate_mcp() {
+  [[ -r "$MCP_CONFIG" ]] || { echo "MCP config missing: $MCP_CONFIG" >&2; return 1; }
+  python3 - "$MCP_CONFIG" <<'PY'
+import json,sys
+with open(sys.argv[1]) as f: d=json.load(f)
+assert isinstance(d.get('mcpServers'),dict) and d['mcpServers'], 'mcpServers missing or empty'
+assert all(isinstance(s,dict) and s.get('command') for s in d['mcpServers'].values())
+PY
+}
+render_presets() {
+  check_requirements
+  local choice scope model path projector ui outfile temp
+  choice="$(preset)"; check_choice "$choice"
+  scope="$(mcp)"; check_mcp "$scope"
+  ui="$(webui_path)"
+  if [[ "$ui" != off ]]; then [[ -f "$ui/index.html" ]] || { echo "No WebUI index.html: $ui" >&2; return 1; }; fi
+  if [[ "$scope" != off ]]; then validate_mcp; has_flag --mcp-servers-config || { echo 'Missing llama-server MCP support' >&2; return 1; }; fi
+  mkdir -p "$CONFIG"; chmod 700 "$CONFIG"
+  temp="$(mktemp "$CONFIG/.models.XXXXXXXX.ini")"
+  {
+    echo 'version = 1'
+    echo
+    echo '[*]'
+    echo 'jinja = true'
+    echo
+    for model in "${MODELS[@]}"; do
+      path="$(model_path "$model")"
+      projector="$(projector_path "$model")"
+      [[ -s "$path" ]] || { echo "Missing model: $path" >&2; return 1; }
+      if [[ -n "$projector" && ! -s "$projector" ]]; then echo "Missing projector: $projector" >&2; return 1; fi
+      case "$model" in text) echo '[lfm-text]' ;; omni) echo '[lfm-omni]' ;; esac
+      printf 'model = %s\n' "$path"
+      [[ -z "$projector" ]] || printf 'mmproj = %s\n' "$projector"
+      if [[ "$model" == text ]]; then echo 'load-on-startup = true'; else echo 'load-on-startup = false'; fi
+      case "$model" in
+        text) echo 'temp = 0.1'; echo 'top-k = 50'; echo 'repeat-penalty = 1.1' ;;
+        omni) echo 'temp = 0'; echo 'reasoning = off' ;;
+      esac
+      model_options "$model" "$choice"
+      if [[ "$scope" == both || "$scope" == "$model" ]]; then
+        printf 'mcp-servers-config = %s\n' "$MCP_CONFIG"
+      fi
+      echo
+    done
+  } > "$temp" || { rm -f "$temp"; return 1; }
+  chmod 600 "$temp"; mv -f "$temp" "$PRESETS"
+  echo "Wrote $PRESETS (preset=$choice; MCP=$scope)"
+}
+install_unit() {
+  mkdir -p "$UNIT_DIR"
+  cat > "$UNIT" <<'SERVICE'
+[Unit]
+Description=LFM router: text (Vulkan) startup; Omni (CPU) on demand
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.bin/lfm-ablit serve
+Restart=on-failure
+RestartSec=3
+TimeoutStartSec=1200
+TimeoutStopSec=30
+Nice=6
+CPUSchedulingPolicy=batch
+CPUWeight=60
+
+[Install]
+WantedBy=default.target
+SERVICE
+  systemctl --user daemon-reload
+  echo "Rebuilt $UNIT"
+}
+setup() {
+  [[ -x "$HOME/.bin/lfm-ablit" ]] || { echo "Install launcher: install -Dm755 ./lfm-ablit '$HOME/.bin/lfm'" >&2; return 1; }
+  render_presets
+  # Migration: only disable/stop previously managed LFM instances. Do not
+  # touch unrelated services (including BigMoE on Edge).
+  local name
+  for name in text omni decision moe littlemoe bigmoe; do
+    systemctl --user disable --now "lfm-ablit@$name.service" >/dev/null 2>&1 || true
+  done
+  install_unit
+  if [[ "${1:-}" == --enable ]]; then systemctl --user enable lfm-ablit.service; fi
+}
+ensure_setup() { if [[ ! -f "$UNIT" || ! -s "$PRESETS" ]]; then setup; fi; }
+restart_if_running() { if systemctl --user is-active --quiet lfm-ablit.service; then systemctl --user restart lfm-ablit.service; fi; }
+router_cmd() {
+  local ui; ui="$(webui_path)"
+  ROUTER_CMD=("$SERVER" --models-preset "$PRESETS" --models-max 2 --models-autoload --host 127.0.0.1 --port "$PORT")
+  if [[ "$ui" != off ]]; then ROUTER_CMD+=(--path "$ui"); fi
+}
+serve() {
+  [[ -s "$PRESETS" ]] || render_presets
+  check_requirements; router_cmd
+  [[ "${LFM_VK_HOST_MEMORY:-0}" != 1 ]] || export GGML_VK_PREFER_HOST_MEMORY=1
+  exec "${ROUTER_CMD[@]}"
+}
+api() { python3 - "$PORT" "${1:-/models}" <<'PY'
+import sys,urllib.request
+url=f'http://127.0.0.1:{sys.argv[1]}{sys.argv[2]}'
+with urllib.request.urlopen(urllib.request.Request(url),timeout=6) as r: print(r.read().decode())
+PY
+}
+status() {
+  systemctl --user --no-pager status lfm-ablit.service 2>/dev/null | head -n 14 || true
+  echo 'Router models:'
+  api /models || echo 'Router unavailable' >&2
+}
+update_setting() { render_presets; restart_if_running; }
+command="${1:-help}"; shift || true
+case "$command" in
+  setup) setup "${1:-}" ;;
+  serve) serve ;;
+  command) router_cmd; printf '%q ' "${ROUTER_CMD[@]}"; printf '\n' ;;
+  start|stop|restart|enable|disable)
+    [[ "${1:-all}" == all ]] || { echo 'Router service controls both default models together; use all.' >&2; exit 2; }
+    if [[ "$command" == start || "$command" == restart || "$command" == enable ]]; then ensure_setup; fi
+    systemctl --user "$command" lfm-ablit.service ;;
+  status) status ;;
+  logs) journalctl --user -u lfm-ablit.service -n "${LFM_LOG_LINES:-100}" --no-pager ;;
+  models) api /models ;;
+  load|unload)
+    target="${1:-}"
+    case "$target" in text) mid=lfm-text ;; omni) mid=lfm-omni ;; *) echo "Choose text or omni" >&2; exit 2;; esac
+    python3 - "$PORT" "$command" "$mid" <<'PYROUTER'
+import json,sys,urllib.request
+port,operation,model=sys.argv[1:]
+request=urllib.request.Request(
+    f"http://127.0.0.1:{port}/models/{operation}",
+    data=json.dumps({"model":model}).encode(),
+    headers={"Content-Type":"application/json"},
+    method="POST")
+with urllib.request.urlopen(request,timeout=600) as result:
+    print(result.read().decode())
+PYROUTER
+    ;;
+  preset)
+    case "${1:-show}" in
+      show) preset ;;
+      list) printf 'fastest (default)\nbalanced\nmemory-saving\n' ;;
+      *) check_choice "$1"; write_state "$PRESET_FILE" "$1"; update_setting ;;
+    esac ;;
+  mcp)
+    case "${1:-show}" in
+      show) printf 'MCP: %s\n' "$(mcp)" ;;
+      on) write_state "$MCP_FILE" both; update_setting ;;
+      *) check_mcp "$1"; write_state "$MCP_FILE" "$1"; update_setting ;;
+    esac ;;
+  webui)
+    case "${1:-show}" in
+      show) printf 'http://127.0.0.1:%s/\nAssets: %s\n' "$PORT" "$(webui_path)" ;;
+      open) xdg-open "http://127.0.0.1:$PORT/" ;;
+      check) python3 - "$PORT" <<'PY'
+import sys,urllib.request
+for path in ('/','/health','/v1/models'):
+ try:
+  with urllib.request.urlopen(f'http://127.0.0.1:{sys.argv[1]}{path}',timeout=5) as r: print(path,r.status,r.headers.get('Content-Type'))
+ except Exception as e: print(path,e)
+PY
+        ;;
+      path)
+        value="${2:-off}"; if [[ "$value" != off ]]; then [[ -f "$value/index.html" ]] || { echo "index.html not found: $value" >&2; exit 1; }; value="$(realpath "$value")"; fi
+        write_state "$WEBUI_FILE" "$value"; restart_if_running ;;
+      *) usage; exit 2 ;;
+    esac ;;
+  doctor)
+    echo "Server: $SERVER"; check_requirements
+    echo "Current preset: $(preset); MCP: $(mcp); port: $PORT"
+    for model in "${MODELS[@]}"; do
+      p="$(model_path "$model")"; [[ -s "$p" ]] && echo "OK $model: $p" || echo "MISSING $model: $p"
+      if [[ "$model" != text ]]; then p="$(projector_path "$model")"; [[ -s "$p" ]] && echo "OK mmproj: $p" || echo "MISSING mmproj: $p"; fi
+    done
+    echo 'Memory (GiB):'; free -h | head -n2
+    echo 'Router status:'; api /models || true ;;
+  warmup)
+    target="${1:-text}"; case "$target" in text|omni) ;; *) echo 'Choose text or omni' >&2; exit 2;; esac
+    python3 - "$PORT" "$target" <<'PY'
+import json,sys,urllib.request
+port,model=sys.argv[1:]; model={'text':'lfm-text','omni':'lfm-omni'}[model]
+req=urllib.request.Request(f'http://127.0.0.1:{port}/v1/chat/completions',data=json.dumps({'model':model,'messages':[{'role':'user','content':'Say OK.'}],'max_tokens':12}).encode(),headers={'Content-Type':'application/json'})
+with urllib.request.urlopen(req,timeout=600) as r: print(r.read().decode()[:1500])
+PY
+    ;;
+  help|-h|--help) usage ;;
+  moe|littlemoe|bigmoe|bench) echo 'MoE support removed. Use BigMoE on Edge GUI.' >&2; exit 2 ;;
+  *) usage; exit 2 ;;
+esac

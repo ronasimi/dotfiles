@@ -1,0 +1,255 @@
+#!/usr/bin/env bash
+# Singleton-Q8_0 (Vulkan) single-model llama-server launcher on port 8080.
+set -euo pipefail
+SERVER="${SINGLETON_SERVER:-/usr/local/bin/llama-server}"
+MODEL_DIR="${SINGLETON_MODEL_DIR:-$HOME/.models/Singleton}"
+MODEL="${SINGLETON_MODEL:-$MODEL_DIR/Singleton-Q8_0.gguf}"
+MMPROJ="${SINGLETON_MMPROJ:-$MODEL_DIR/mmproj-Singleton-BF16.gguf}"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/singleton"
+UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+UNIT="$UNIT_DIR/singleton.service"
+MCP_CONFIG="${SINGLETON_MCP_CONFIG:-$HOME/.config/llama-google-mcp/mcp.json}"
+PRESET_FILE="$STATE/preset"
+MCP_FILE="$STATE/mcp"
+WEBUI_FILE="$STATE/ui-path"
+PORT="${SINGLETON_PORT:-8080}"
+
+usage() {
+  cat <<'HELP'
+Usage: singleton setup [--enable]       Recreate singleton.service
+       singleton start|stop|restart|status|enable|disable
+       singleton preset [show|list|fastest|balanced|memory-saving]
+       singleton mcp [show|off|on]
+       singleton webui [show|check|open|path [DIR|off]]
+       singleton web                    Open WebUI in default browser
+       singleton command                Print server launch command
+       singleton serve                  Run server in foreground (systemd entrypoint)
+       singleton doctor|logs|models|warmup
+
+API endpoint: http://127.0.0.1:8080/v1
+Default model: ~/.models/Singleton/Singleton-Q8_0.gguf
+Default preset: fastest (Vulkan 512/128).
+Overrides: SINGLETON_MODEL, SINGLETON_MODEL_DIR, SINGLETON_MMPROJ (or 'off'),
+           SINGLETON_PORT, SINGLETON_RAM_CACHE_MIB, SINGLETON_VK_HOST_MEMORY.
+Changes to preset, MCP or WebUI settings restart an active service.
+HELP
+}
+
+write_state() { mkdir -p "$STATE"; chmod 700 "$STATE"; printf '%s\n' "$2" > "$1"; chmod 600 "$1"; }
+read_state() { local value="$2"; if [[ -s "$1" ]]; then IFS= read -r value < "$1" || true; fi; printf '%s\n' "$value"; }
+preset() { read_state "$PRESET_FILE" fastest; }
+mcp() { read_state "$MCP_FILE" off; }
+webui_path() { read_state "$WEBUI_FILE" off; }
+check_choice() { case "$1" in fastest|balanced|memory-saving) ;; *) echo "Invalid preset: $1" >&2; return 2;; esac; }
+check_mcp() { case "$1" in off|on) ;; *) echo "Invalid MCP setting: $1" >&2; return 2;; esac; }
+
+check_requirements() {
+  [[ -x "$SERVER" ]] || { echo "Missing executable: $SERVER" >&2; return 1; }
+  SERVER_HELP="$($SERVER --help 2>&1 || true)"
+}
+
+# Only optional flags the locally installed binary understands are emitted.
+has_flag() { [[ "$SERVER_HELP" == *"$1"* ]]; }
+
+validate_mcp() {
+  [[ -r "$MCP_CONFIG" ]] || { echo "MCP config missing: $MCP_CONFIG" >&2; return 1; }
+  python3 - "$MCP_CONFIG" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    d = json.load(f)
+assert isinstance(d.get('mcpServers'), dict) and d['mcpServers'], 'mcpServers missing or empty'
+assert all(isinstance(s, dict) and s.get('command') for s in d['mcpServers'].values())
+PY
+}
+
+server_cmd() {
+  check_requirements
+  local choice scope ui ngl=99 batch=512 ubatch=128 threads=4 threads_batch=4 cache
+  choice="$(preset)"; check_choice "$choice"
+  scope="$(mcp)"; check_mcp "$scope"
+  ui="$(webui_path)"
+  cache="${SINGLETON_RAM_CACHE_MIB:-1024}"
+
+  case "$choice" in
+    fastest) : ;;
+    balanced) threads=2; threads_batch=4 ;;
+    memory-saving) threads=4; threads_batch=6 ;;
+  esac
+
+  [[ -s "$MODEL" ]] || { echo "Missing model: $MODEL" >&2; return 1; }
+  if [[ "$ui" != off ]]; then [[ -f "$ui/index.html" ]] || { echo "No WebUI index.html: $ui" >&2; return 1; }; fi
+  if [[ "$scope" != off ]]; then validate_mcp; has_flag --mcp-servers-config || { echo 'Missing llama-server MCP support' >&2; return 1; }; fi
+
+  SERVER_CMD=(
+    "$SERVER"
+    -m "$MODEL"
+    --alias singleton
+    --host 127.0.0.1
+    --port "$PORT"
+    -ngl "$ngl"
+    --fit off
+    --flash-attn on
+    --cache-type-k q8_0
+    --cache-type-v q8_0
+    -b "$batch"
+    -ub "$ubatch"
+    -t "$threads"
+    -tb "$threads_batch"
+    -np 1
+    --poll 0
+    --poll-batch 0
+    --temp 0.1
+    --top-k 50
+    --repeat-penalty 1.1
+  )
+  if has_flag --jinja; then SERVER_CMD+=(--jinja); fi
+  if [[ "$MMPROJ" != off && -s "$MMPROJ" ]]; then SERVER_CMD+=(--mmproj "$MMPROJ"); fi
+  if has_flag --cache-ram; then SERVER_CMD+=(--cache-ram "$cache"); fi
+  if [[ "$scope" != off ]]; then SERVER_CMD+=(--mcp-servers-config "$MCP_CONFIG"); fi
+  if [[ "$ui" != off ]]; then SERVER_CMD+=(--path "$ui"); fi
+}
+
+install_unit() {
+  mkdir -p "$UNIT_DIR"
+  cat > "$UNIT" <<'SERVICE'
+[Unit]
+Description=Singleton Q8_0 (Vulkan) llama-server
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.bin/singleton serve
+Restart=on-failure
+RestartSec=3
+TimeoutStartSec=1200
+TimeoutStopSec=30
+Nice=6
+CPUSchedulingPolicy=batch
+CPUWeight=60
+
+[Install]
+WantedBy=default.target
+SERVICE
+  systemctl --user daemon-reload
+  echo "Rebuilt $UNIT"
+}
+
+setup() {
+  [[ -x "$HOME/.bin/singleton" ]] || { echo "Install launcher: install -Dm755 ./singleton '$HOME/.bin/singleton'" >&2; return 1; }
+  server_cmd >/dev/null
+  install_unit
+  if [[ "${1:-}" == --enable ]]; then systemctl --user enable singleton.service; fi
+}
+
+ensure_setup() { if [[ ! -f "$UNIT" ]]; then setup; fi; }
+restart_if_running() { if systemctl --user is-active --quiet singleton.service; then systemctl --user restart singleton.service; fi; }
+
+serve() {
+  server_cmd
+  [[ "${SINGLETON_VK_HOST_MEMORY:-0}" != 1 ]] || export GGML_VK_PREFER_HOST_MEMORY=1
+  exec "${SERVER_CMD[@]}"
+}
+
+api() {
+  local path="${1:-/v1/models}" data="${2:-}" timeout="${3:-6}" limit="${4:-0}"
+  python3 - "$PORT" "$path" "$data" "$timeout" "$limit" <<'PY'
+import sys, urllib.error, urllib.request
+port, path, data, timeout, limit = sys.argv[1:]
+url = f'http://127.0.0.1:{port}{path}'
+req = urllib.request.Request(
+    url,
+    data=data.encode() if data else None,
+    headers={'Content-Type': 'application/json'} if data else {},
+    method='POST' if data else 'GET',
+)
+try:
+    with urllib.request.urlopen(req, timeout=float(timeout)) as r:
+        body = r.read().decode()
+        if int(limit) > 0:
+            body = body[:int(limit)]
+        print(body)
+except urllib.error.HTTPError as e:
+    body = e.read().decode(errors='replace').strip()
+    msg = f'Server error: HTTP {e.code} {e.reason}'
+    if body:
+        msg = f'{msg}: {body}'
+    print(msg, file=sys.stderr)
+    sys.exit(1)
+except (urllib.error.URLError, OSError):
+    print(f'Server unavailable on port {port}', file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+open_webui() {
+  api /v1/models >/dev/null
+  command -v xdg-open >/dev/null || { echo 'xdg-open not found' >&2; return 1; }
+  xdg-open "http://127.0.0.1:$PORT/" >/dev/null 2>&1 </dev/null &
+}
+
+status() {
+  systemctl --user --no-pager status singleton.service 2>/dev/null | head -n 14 || true
+  echo 'Server models:'
+  api /v1/models || true
+}
+
+command="${1:-help}"; shift || true
+case "$command" in
+  setup) setup "${1:-}" ;;
+  serve) serve ;;
+  command) server_cmd; printf '%q ' "${SERVER_CMD[@]}"; printf '\n' ;;
+  start|stop|restart|enable|disable)
+    if [[ "$command" == start || "$command" == restart || "$command" == enable ]]; then ensure_setup; fi
+    systemctl --user "$command" singleton.service ;;
+  status) status ;;
+  logs) journalctl --user -u singleton.service -n "${SINGLETON_LOG_LINES:-100}" --no-pager ;;
+  models) api /v1/models ;;
+  preset)
+    case "${1:-show}" in
+      show) preset ;;
+      list) printf 'fastest (default)\nbalanced\nmemory-saving\n' ;;
+      *) check_choice "$1"; write_state "$PRESET_FILE" "$1"; restart_if_running ;;
+    esac ;;
+  mcp)
+    case "${1:-show}" in
+      show) printf 'MCP: %s\n' "$(mcp)" ;;
+      *) check_mcp "$1"; write_state "$MCP_FILE" "$1"; restart_if_running ;;
+    esac ;;
+  web) open_webui ;;
+  webui)
+    case "${1:-show}" in
+      show) printf 'http://127.0.0.1:%s/\nAssets: %s\n' "$PORT" "$(webui_path)" ;;
+      open) open_webui ;;
+      check) python3 - "$PORT" <<'PY'
+import sys, urllib.request
+for path in ('/', '/health', '/v1/models'):
+    try:
+        with urllib.request.urlopen(f'http://127.0.0.1:{sys.argv[1]}{path}', timeout=5) as r:
+            print(path, r.status, r.headers.get('Content-Type'))
+    except Exception as e:
+        print(path, e)
+PY
+        ;;
+      path)
+        value="${2:-off}"
+        if [[ "$value" != off ]]; then
+          [[ -f "$value/index.html" ]] || { echo "index.html not found: $value" >&2; exit 1; }
+          value="$(realpath "$value")"
+        fi
+        write_state "$WEBUI_FILE" "$value"; restart_if_running ;;
+      *) usage; exit 2 ;;
+    esac ;;
+  doctor)
+    echo "Server: $SERVER"; check_requirements
+    echo "Current preset: $(preset); MCP: $(mcp); port: $PORT"
+    [[ -s "$MODEL" ]] && echo "OK model: $MODEL" || echo "MISSING model: $MODEL"
+    if [[ "$MMPROJ" != off ]]; then
+      [[ -s "$MMPROJ" ]] && echo "OK mmproj: $MMPROJ" || echo "OPTIONAL mmproj not found: $MMPROJ"
+    fi
+    echo 'Memory (GiB):'; free -h | head -n2
+    echo 'Server status:'; api /v1/models || true ;;
+  warmup)
+    api /v1/chat/completions '{"model":"singleton","messages":[{"role":"user","content":"Say OK."}],"max_tokens":12}' 600 1500 ;;
+  help|-h|--help) usage ;;
+  *) usage; exit 2 ;;
+esac

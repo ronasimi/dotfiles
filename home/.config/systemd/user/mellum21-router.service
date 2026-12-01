@@ -1,0 +1,13 @@
+[Unit]
+Description=Mellum 2.1 On-Demand Router (llama-server)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/home/ron/.bin/mellum21-router
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

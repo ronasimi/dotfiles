@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Mellum 2.1 llama.cpp GPU-layer sweep, independent of the BMoE launcher."""
+import argparse
+import csv
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+MODEL_DIR = Path.home() / '.models' / 'mellum21'
+PROMPT_UNIT = ('Explain Linux virtual memory, page tables, transparent huge pages, swap, '
+               'GPU shared memory on AMD APUs, and performance implications. '
+               'Compare CPU and Vulkan execution in detail. ')
+PROMPT = (PROMPT_UNIT * 24) + 'Now summarize the main tradeoffs in an actionable checklist.'
+
+
+def call_json(url, payload=None, timeout=5):
+    body = None if payload is None else json.dumps(payload).encode()
+    req = urllib.request.Request(url, data=body, headers={'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def ready(port):
+    try:
+        data = call_json(f'http://127.0.0.1:{port}/health', timeout=3)
+        return data.get('status') == 'ok'
+    except (OSError, ValueError, urllib.error.HTTPError):
+        return False
+
+
+def stop_process(proc):
+    if proc is None or proc.poll() is not None:
+        return
+    # Own process group only; never stop the user's unrelated servers.
+    os.killpg(proc.pid, signal.SIGTERM)
+    try:
+        proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('layers', nargs='*', type=int, default=[0, 2, 4, 6, 8, 10])
+    parser.add_argument('--runs', type=int, default=int(os.getenv('BENCH_RUNS', '2')))
+    parser.add_argument('--port', type=int, default=int(os.getenv('MELLUM21_BENCH_PORT', '8085')))
+    parser.add_argument('--ctx', type=int, default=int(os.getenv('MELLUM21_CTX', '131072')))
+    parser.add_argument('--cache', type=int, default=int(os.getenv('MELLUM21_CACHE', '256')))
+    parser.add_argument('--cpu-share', type=float, default=float(os.getenv('MELLUM21_CPU_SHARE', '0')))
+    parser.add_argument('--startup-timeout', type=int, default=180)
+    parser.add_argument('--request-timeout', type=int, default=300)
+    parser.add_argument('--model', default=os.getenv('MELLUM21_MODEL'))
+    parser.add_argument('--output-dir', type=Path)
+    args = parser.parse_args()
+    if not args.layers or any(n < 0 for n in args.layers) or args.runs < 1:
+        parser.error('layers must be nonnegative and runs must be >= 1')
+    if not (0 <= args.cpu_share <= 1) or args.cache < 0:
+        parser.error('cpu share must be 0..1 and cache must be >= 0')
+    if args.model:
+        model = Path(args.model).expanduser()
+    else:
+        matches = sorted(MODEL_DIR.glob('*Mellum2.1*IQ4_XS*.gguf'))
+        if len(matches) != 1:
+            parser.error(f'expected one Mellum2.1 IQ4_XS GGUF under {MODEL_DIR}; found {len(matches)}. Pass --model PATH')
+        model = matches[0]
+    if not model.is_file():
+        parser.error(f'model not found: {model}')
+    # Refuse occupied port rather than starting a benchmark against a different model.
+    with socket.socket() as s:
+        if s.connect_ex(('127.0.0.1', args.port)) == 0:
+            parser.error(f'port {args.port} already in use; use --port or stop its owner')
+    stamp = dt.datetime.now().strftime('%Y%m%d-%H%M%S')
+    output = args.output_dir or Path.home() / f'mellum21-bench-{stamp}'
+    output.mkdir(parents=True, exist_ok=True)
+    results = output / 'results.tsv'
+    print(f'Model: {model}\nOutput: {output}\nContext: {args.ctx}; cache: {args.cache} MiB; CPU share: {args.cpu_share}')
+    print(f'Layers: {args.layers}; {args.runs} run(s) each; dedicated port: {args.port}', flush=True)
+    rows = []
+    proc = None
+    try:
+        for ngl in args.layers:
+            print(f'\n=== GPU layers: {ngl} ===', flush=True)
+            logpath = output / f'layers-{ngl}.log'
+            cmd = [
+                'llama-server', '-m', str(model), '--alias', 'mellum21-bench',
+                '--host', '127.0.0.1', '--port', str(args.port),
+                '-c', str(args.ctx), '-np', '1', '-t', '6', '-tb', '6',
+                '-b', '1024', '-ub', '256', '-fa', 'on',
+                '-ctk', 'q8_0', '-ctv', 'q4_0',
+                '--cpu-moe', '--moe-cache-mib', str(args.cache),
+                '--moe-cache-cpu-share', str(args.cpu_share),
+                '-ngl', str(ngl), '-dev', 'Vulkan0', '-fit', 'off',
+                '--load-mode', 'mmap',
+            ]
+            (output / f'layers-{ngl}.command.txt').write_text(' '.join(cmd) + '\n')
+            with logpath.open('w') as lf:
+                try:
+                    proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+                except FileNotFoundError:
+                    print('ERROR: llama-server not found on PATH', file=sys.stderr)
+                    return 1
+                deadline = time.monotonic() + args.startup_timeout
+                while time.monotonic() < deadline and proc.poll() is None and not ready(args.port):
+                    time.sleep(2)
+                if not ready(args.port):
+                    print('LOAD_FAILED (see log)', flush=True)
+                    rows.append([ngl, 0, '', '', '', '', 'LOAD_FAILED'])
+                    stop_process(proc)
+                    proc = None
+                    continue
+                for run in range(1, args.runs + 1):
+                    print(f'Run {run}/{args.runs}...', flush=True)
+                    try:
+                        response = call_json(f'http://127.0.0.1:{args.port}/completion', {
+                            'prompt': PROMPT,
+                            'n_predict': 512,
+                            'temperature': 0,
+                            'seed': 42,
+                            'cache_prompt': False,
+                        }, timeout=args.request_timeout)
+                        (output / f'layers-{ngl}-run-{run}.json').write_text(json.dumps(response, indent=2))
+                        timings = response.get('timings', {})
+                        count = timings.get('predicted_n', 0)
+                        pp = timings.get('prompt_per_second', 0)
+                        tg = timings.get('predicted_per_second', 0)
+                        status = 'OK' if count and tg else 'INVALID_RESPONSE'
+                        rows.append([ngl, run, pp, tg, count, timings.get('prompt_n', ''), status])
+                        print(f'  {status}: prefill={pp:.2f} tok/s, decode={tg:.2f} tok/s, generated={count}', flush=True)
+                    except (OSError, ValueError, urllib.error.HTTPError) as exc:
+                        status = 'REQUEST_FAILED'
+                        rows.append([ngl, run, '', '', '', '', status])
+                        print(f'  {status}: {exc}', flush=True)
+                        if proc.poll() is not None:
+                            break
+                stop_process(proc)
+                proc = None
+            # Flush incremental results for interrupted runs.
+            with results.open('w', newline='') as file:
+                writer = csv.writer(file, delimiter='\t')
+                writer.writerow(['layers', 'run', 'prefill_tok_s', 'decode_tok_s', 'generated', 'prompt_tokens', 'status'])
+                writer.writerows(rows)
+    except KeyboardInterrupt:
+        print('\nInterrupted; retaining completed results.', flush=True)
+    finally:
+        stop_process(proc)
+        with results.open('w', newline='') as file:
+            writer = csv.writer(file, delimiter='\t')
+            writer.writerow(['layers', 'run', 'prefill_tok_s', 'decode_tok_s', 'generated', 'prompt_tokens', 'status'])
+            writer.writerows(rows)
+        print('\n=== AVERAGES (successful runs) ===')
+        for ngl in args.layers:
+            subset = [r for r in rows if r[0] == ngl and r[-1] == 'OK']
+            if subset:
+                print(f'{ngl:>3} layers: prefill {sum(float(r[2]) for r in subset)/len(subset):.2f} tok/s; '
+                      f'decode {sum(float(r[3]) for r in subset)/len(subset):.2f} tok/s; n={len(subset)}')
+            else:
+                print(f'{ngl:>3} layers: no successful runs')
+        print(f'\nResults: {results}\nLogs: {output}\nBenchmark server stopped.')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

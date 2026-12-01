@@ -11,11 +11,11 @@ ExecStartPre=-/usr/bin/tmux -L tilde kill-server
 
 # Start with a fixed virtual size, then let tmux resize on attachment.
 # Pane 0: Zsh, entire left (55%% width)
-# Pane 1: btop, upper-right (45%% width, 50%% height)
-# Pane 2: rTorrent, lower-right (45%% width, 50%% height)
+# Pane 1: btop, upper-right (45%% width, approximately 65%% height)
+# Pane 2: rTorrent, lower-right (45%% width, approximately 35%% height)
 # Keep an interactive shell open if rTorrent fails instead of losing the pane.
 # The startup error remains on-screen for troubleshooting.
-ExecStart=/usr/bin/bash -c '/usr/bin/tmux -L tilde new-session -x 240 -y 60 -s tilde -n tilde -d "zsh; /usr/bin/tmux -L tilde kill-session -t tilde" && /usr/bin/tmux -L tilde split-window -t tilde:tilde.0 -h -p 45 "btop" && /usr/bin/tmux -L tilde split-window -t tilde:tilde.1 -v -p 50 "rtorrent || exec zsh -li" && /usr/bin/tmux -L tilde select-pane -t tilde:tilde.0'
+ExecStart=/usr/bin/bash -c '/usr/bin/tmux -L tilde new-session -x 240 -y 60 -s tilde -n tilde -d "zsh; /usr/bin/tmux -L tilde kill-session -t tilde" && /usr/bin/tmux -L tilde split-window -t tilde:tilde.0 -h -p 45 "btop" && /usr/bin/tmux -L tilde split-window -t tilde:tilde.1 -v -p 35 "rtorrent || exec zsh -li" && /usr/bin/tmux -L tilde select-pane -t tilde:tilde.0'
 
 # Ask rTorrent to quit and allow up to 5 seconds before closing this
 # dedicated tmux session. Check its pane, not unrelated rTorrent PIDs.

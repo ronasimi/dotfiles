@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Mellum 2.1 Router — on-demand loader for Thinking & Instruct MTP IQ4-XS.
+# Uses llama-server router mode with --models-max 1 so neither model is
+# loaded at startup and at most 1 model is resident at a time.
+
+HOST="${MELLUM21_HOST:-127.0.0.1}"
+PORT="${MELLUM21_PORT:-8080}"
+PRESET="${MELLUM21_PRESET:-$HOME/.config/mellum21/models.ini}"
+MODELS_MAX="${MELLUM21_MODELS_MAX:-1}"
+IDLE_SLEEP="${MELLUM21_IDLE_SLEEP:--1}"
+
+export GGML_VK_SERIALIZE_SUBMISSIONS=1
+export GGML_VK_MAX_NODES_PER_SUBMIT=1
+
+if [[ ! -r "$PRESET" ]]; then
+  echo "Preset file not found or unreadable: $PRESET" >&2
+  exit 1
+fi
+
+args=(
+  --models-preset "$PRESET"
+  --models-max "$MODELS_MAX"
+  --host "$HOST"
+  --port "$PORT"
+)
+
+if [[ "$IDLE_SLEEP" != "-1" ]]; then
+  args+=(--sleep-idle-seconds "$IDLE_SLEEP")
+fi
+
+exec llama-server "${args[@]}" "$@"

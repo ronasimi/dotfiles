@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Pick a Git project, reuse its tmux session, or create one running Pi.
+set -euo pipefail
+ROOT="${PI_PROJECTS_DIR:-$HOME/Projects}"
+if [[ "${1:-}" == --list ]]; then
+    for dir in "$ROOT"/*/; do
+        [[ -e "${dir}.git" ]] && basename "$dir"
+    done
+    exit 0
+fi
+if [[ $# -gt 1 ]]; then echo 'Usage: pi-project [project-name | --list]' >&2; exit 2; fi
+if [[ $# == 1 ]]; then
+    project=$1
+else
+    project=$("$0" --list | walker --dmenu --placeholder 'Pi project') || exit 0
+fi
+[[ -n "$project" ]] || exit 0
+[[ "$project" != */* && "$project" != . && "$project" != .. && -e "$ROOT/$project/.git" ]] || {
+    echo "Not a top-level Git project: $project" >&2; exit 1;
+}
+dir=$(cd "$ROOT/$project" && pwd -P)
+# tmux treats periods and colons specially in session names.
+session="project-${project//[.:]/_}"
+if tmux has-session -t "=$session" 2>/dev/null; then
+    existing=$(tmux display-message -p -t "=$session" '#{session_path}')
+    [[ "$existing" == "$dir" ]] || {
+        echo "Session name collision: $session belongs to $existing" >&2; exit 1;
+    }
+else
+    tmux new-session -d -s "$session" -c "$dir" pi
+fi
+if [[ -n "${TMUX:-}" ]]; then
+    exec tmux switch-client -t "=$session"
+else
+    exec kitty --directory "$dir" tmux attach-session -t "=$session"
+fi

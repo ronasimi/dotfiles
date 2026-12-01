@@ -1,0 +1,555 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Mellum 2.1 Thinking-MTP IQ4_XS — llama.cpp launcher (integrated head).
+# Tested bounded mitigation: context 65536, batch 512, microbatch 128, MTP1.
+# All Vulkan layers, FA on, CPU Q8_0/K + Q4_0/V KV, threads 4/6 unchanged.
+# Evidence: ~/Downloads/mellum21-repro/root-cause-20261201-082235/REPORT.md.
+# Only <=32768 actual fully re-prefilled prompt tokens were tested (plus 1 output).
+# 64K is configured context, NOT an enforced input cap or reliability guarantee.
+# Sustained decode and arbitrary prompts require separate bounded validation.
+# The embedded benchmark is an incompatible legacy 128K placement/batch sweep;
+# it changes the mitigation profile and MUST NOT be used to validate this preset.
+# Integrated MTP head: --spec-type draft-mtp --spec-draft-n-max 1, no -md.
+NAME=mellum21
+MODEL_DIR="${MELLUM21_MODEL_DIR:-$HOME/.models/mellum21}"
+CONTEXT="${MELLUM21_CTX:-65536}"
+PORT="${MELLUM21_PORT:-8080}"
+HOST="${MELLUM21_HOST:-127.0.0.1}"
+GPU_LAYERS="${MELLUM21_NGL:-all}"
+THREADS="${MELLUM21_THREADS:-4}"
+BATCH_THREADS="${MELLUM21_BATCH_THREADS:-6}"
+BATCH_SIZE="${MELLUM21_BATCH_SIZE:-512}"
+UBATCH_SIZE="${MELLUM21_UBATCH_SIZE:-128}"
+CACHE="${MELLUM21_CACHE:-256}"
+DEVICE="${MELLUM21_DEVICE:-Vulkan0}"
+MTP_DEPTH="${MELLUM21_MTP_DEPTH-1}"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/mellum21"
+PIDFILE="$STATE/llama.pid"
+LOGFILE="$STATE/llama.log"
+COMMAND="${1:-start}"
+# Keep the exact tested Vulkan submission/logging profile. These are fixed here:
+# this build enables serialization/logger by presence, so value 0 is NOT off.
+export GGML_VK_SERIALIZE_SUBMISSIONS=1
+export GGML_VK_MAX_NODES_PER_SUBMIT=1
+export GGML_VK_SYNC_LOGGER=1
+
+usage() {
+  printf '%s\n' 'Usage: mellum21 {start|foreground|stop|restart|status|logs|model|benchmark}' \
+    'Environment: MELLUM21_MODEL, MELLUM21_MODEL_DIR, MELLUM21_CTX, MELLUM21_PORT,' \
+    'MELLUM21_HOST, MELLUM21_NGL,' \
+    'MELLUM21_THREADS, MELLUM21_BATCH_THREADS, MELLUM21_BATCH_SIZE,' \
+    'MELLUM21_UBATCH_SIZE, MELLUM21_CACHE, MELLUM21_DEVICE,' \
+    'MELLUM21_MTP_DEPTH (0..4, default 1; 0 disables MTP with --spec-type none),' \
+    'MELLUM21_BENCH_RUNS (default 3), MELLUM21_BENCH_START_TIMEOUT (default 360),' \
+    'MELLUM21_BENCH_REQUEST_TIMEOUT (default 240)' \
+    'Default model: combined Mellum2.1-12B-A2.5B-Thinking-MTP-IQ4[-_]XS.gguf.' \
+    'MTP uses the integrated head in that same file; no separate drafter or -md.' \
+    'MELLUM21_MODEL overrides discovery; with MTP on, its basename must contain' \
+    'Thinking-MTP and end in .gguf (filename guard only; llama.cpp checks tensors).' \
+    'For the original no-head model, set MELLUM21_MODEL and MELLUM21_MTP_DEPTH=0.' \
+    'Unset LLAMA_ARG_SPEC_DRAFT_MODEL, LLAMA_ARG_SPEC_DRAFT_HF_REPO and' \
+    'LLAMA_ARG_SPEC_TYPE: this launcher controls integrated MTP, never a separate drafter.' \
+    'Defaults: context=65536, batch=512, microbatch=128, MTP=1; FA on; CPU Q8K/Q4V.' \
+    'Fixed Vulkan env: GGML_VK_SERIALIZE_SUBMISSIONS=1, GGML_VK_MAX_NODES_PER_SUBMIT=1,' \
+    'GGML_VK_SYNC_LOGGER=1 (noisy; these three settings override inherited values).' \
+    'Other MELLUM21_* overrides remain available, but depart from the tested profile.' \
+    'WARNING: only <=32768 actual fully re-prefilled prompt tokens were tested.' \
+    '64K context is NOT an input cap or a guarantee of reliability or sustained decode.' \
+    'Benchmark: INCOMPATIBLE legacy 128K placement/batch sweep; changes this profile.' \
+    'Do not use the embedded benchmark to validate the mitigation preset.'
+}
+
+resolve_model() {
+  case "$MTP_DEPTH" in
+    0|1|2|3|4) ;;
+    *) echo 'MELLUM21_MTP_DEPTH must be 0..4 (default 1; 0 disables MTP).' >&2; exit 1 ;;
+  esac
+  if [[ -n "${MELLUM21_MODEL:-}" ]]; then
+    MODEL="$MELLUM21_MODEL"
+  else
+    local -a candidates=()
+    shopt -s nullglob nocaseglob
+    # Accept the measured file's local IQ4-XS spelling and upstream IQ4_XS.
+    # Excludes the original no-head IQ4_XS, Q4_K_M and standalone MTP head.
+    candidates=("$MODEL_DIR"/Mellum2.1-12B-A2.5B-Thinking-MTP-IQ4[-_]XS.gguf)
+    shopt -u nullglob nocaseglob
+    if (( ${#candidates[@]} == 0 )); then
+      echo "Combined Mellum 2.1 Thinking-MTP IQ4_XS GGUF not found under $MODEL_DIR; set MELLUM21_MODEL explicitly." >&2
+      exit 1
+    fi
+    if (( ${#candidates[@]} > 1 )); then
+      printf 'Multiple combined Mellum 2.1 Thinking-MTP IQ4_XS files; set MELLUM21_MODEL:\n' >&2
+      printf '  %s\n' "${candidates[@]}" >&2
+      exit 1
+    fi
+    MODEL="${candidates[0]}"
+  fi
+  [[ -f "$MODEL" && -r "$MODEL" ]] || { echo "Model not found or unreadable: $MODEL" >&2; exit 1; }
+  local basename="${MODEL##*/}"
+  case "${basename,,}" in
+    mtp-*) echo "Standalone MTP head is not a complete model: $MODEL" >&2; exit 1 ;;
+  esac
+  if [[ "$MTP_DEPTH" != 0 && "${basename,,}" != *thinking-mtp*.gguf ]]; then
+    echo 'MTP requires a combined *Thinking-MTP*.gguf model (filename guard); for an original no-head model set MELLUM21_MTP_DEPTH=0.' >&2
+    exit 1
+  fi
+}
+
+configure_mtp() {
+  # Do not let llama.cpp's environment inject a separate drafter or extra spec type.
+  local env_name
+  for env_name in LLAMA_ARG_SPEC_DRAFT_MODEL LLAMA_ARG_SPEC_DRAFT_HF_REPO LLAMA_ARG_SPEC_TYPE; do
+    if [[ -n "${!env_name:-}" ]]; then
+      echo "Unset $env_name: mellum21 controls integrated MTP via MELLUM21_MTP_DEPTH, never a separate drafter." >&2
+      exit 1
+    fi
+  done
+  MTP_ARGS=(--spec-type none)
+  if [[ "$MTP_DEPTH" != 0 ]]; then
+    MTP_ARGS=(--spec-type draft-mtp --spec-draft-n-max "$MTP_DEPTH")
+  fi
+}
+
+running() {
+  [[ -s "$PIDFILE" ]] || return 1
+  local pid cmdline
+  pid="$(cat "$PIDFILE")"
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)" || return 1
+  [[ "$cmdline" == *llama-server* && "$cmdline" == *"--alias $NAME"* ]]
+}
+
+stop_server() {
+  if running; then
+    local pid
+    pid="$(cat "$PIDFILE")"
+    kill "$pid"
+    for ((i=0; i<30; i++)); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.2
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      echo "Server has not exited (PID $pid); refusing to launch a second instance" >&2
+      exit 1
+    fi
+    echo "Stopped $NAME (PID $pid)"
+  else
+    echo "$NAME not running via this launcher"
+  fi
+  rm -f "$PIDFILE"
+}
+
+start_server() {
+  command -v llama-server >/dev/null || { echo 'llama-server not found' >&2; exit 1; }
+  resolve_model
+  configure_mtp
+  if running; then echo "Already running (PID $(cat "$PIDFILE"))"; return; fi
+  mkdir -p "$STATE"
+  local -a args=(
+    -m "$MODEL" --alias "$NAME" --host "$HOST" --port "$PORT"
+    -c "$CONTEXT" -np 1
+    -t "$THREADS" -tb "$BATCH_THREADS" -b "$BATCH_SIZE" -ub "$UBATCH_SIZE"
+    -fa on -ctk q8_0 -ctv q4_0 --no-kv-offload
+    --poll 0 --poll-batch 0 -cram "$CACHE"
+    -ngl "$GPU_LAYERS" -dev "$DEVICE" -fit off --load-mode mmap
+  )
+  args+=("${MTP_ARGS[@]}")
+  printf 'Model: %s | MTP depth=%s (0=disabled; enabled uses integrated head; no separate drafter)\n' \
+    "$MODEL" "$MTP_DEPTH" >&2
+  echo 'WARNING: tested fully re-prefilled prompts <=32768 actual tokens only; 64K context is not an input cap or reliability guarantee.' >&2
+  if [[ "$COMMAND" == foreground ]]; then exec llama-server "${args[@]}"; fi
+  nohup llama-server "${args[@]}" >"$LOGFILE" 2>&1 </dev/null &
+  local pid=$!
+  echo "$pid" > "$PIDFILE"
+  sleep 1
+  if ! running; then
+    echo "Server exited during startup; check $LOGFILE" >&2
+    tail -n 25 "$LOGFILE" >&2 || true
+    rm -f "$PIDFILE"
+    exit 1
+  fi
+  printf 'Started %s in background PID=%s | http://%s:%s | context=%s | GPU layers=%s | CPU KV=Q8_0/Q4_0\n' \
+    "$NAME" "$pid" "$HOST" "$PORT" "$CONTEXT" "$GPU_LAYERS"
+  printf 'Placement settings: GPU layers=%s | CPU KV Q8/Q4 | threads=%s/%s | batch=%s/%s\n' \
+    "$GPU_LAYERS" "$THREADS" "$BATCH_THREADS" "$BATCH_SIZE" "$UBATCH_SIZE"
+  echo "Model: $MODEL"
+  echo "Log: $LOGFILE"
+}
+
+benchmark() {
+  echo 'WARNING: incompatible legacy 128K batch/placement sweep; NOT mitigation-preset validation. Do not run for this preset.' >&2
+  command -v llama-server >/dev/null || { echo 'llama-server not found' >&2; exit 1; }
+  command -v python3 >/dev/null || { echo 'python3 not found' >&2; exit 1; }
+  resolve_model
+  configure_mtp
+  if running; then
+    echo 'Benchmark requires exclusive access: stop the launcher-managed server first (mellum21 stop).' >&2
+    return 1
+  fi
+  mkdir -p "$STATE"
+  # Legacy placement/batch sweep; keep selected model and MTP depth constant.
+  MELLUM_BENCH_MTP_DEPTH="$MTP_DEPTH" MELLUM_BENCH_MODEL="$MODEL" MELLUM_BENCH_STATE="$STATE" \
+  MELLUM_BENCH_HOST="$HOST" MELLUM_BENCH_PORT="$PORT" \
+  MELLUM_BENCH_CONTEXT="$CONTEXT" MELLUM_BENCH_NGL="$GPU_LAYERS" \
+  MELLUM_BENCH_DEVICE="$DEVICE" python3 - <<'PYBENCH'
+import csv
+import datetime as dt
+import difflib
+import json
+import math
+import os
+import pathlib
+import signal
+import socket
+import statistics
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+model = os.environ['MELLUM_BENCH_MODEL']
+state = pathlib.Path(os.environ['MELLUM_BENCH_STATE'])
+host = os.environ['MELLUM_BENCH_HOST']
+port = int(os.environ['MELLUM_BENCH_PORT'])
+ctx = int(os.environ['MELLUM_BENCH_CONTEXT'])
+ngl = os.environ['MELLUM_BENCH_NGL']
+device = os.environ['MELLUM_BENCH_DEVICE']
+mtp_depth = int(os.environ['MELLUM_BENCH_MTP_DEPTH'])
+mtp_args = (['--spec-type', 'draft-mtp', '--spec-draft-n-max', str(mtp_depth)]
+            if mtp_depth else ['--spec-type', 'none'])
+print(f'Legacy placement/batch sweep: model={model}; fixed MTP depth={mtp_depth}; '
+      'integrated head only (no separate drafter). Not an MTP depth sweep.', flush=True)
+repeats = int(os.getenv('MELLUM21_BENCH_RUNS', '3'))
+start_timeout = int(os.getenv('MELLUM21_BENCH_START_TIMEOUT', '360'))
+request_timeout = int(os.getenv('MELLUM21_BENCH_REQUEST_TIMEOUT', '240'))
+if not 1 <= repeats <= 20:
+    sys.exit('MELLUM21_BENCH_RUNS must be 1..20')
+if ctx != 131072:
+    sys.exit('Benchmark requires 128K context (MELLUM21_CTX=131072).')
+if host not in ('127.0.0.1', 'localhost', '::1'):
+    sys.exit('Benchmark requires a loopback host; set MELLUM21_HOST=127.0.0.1')
+
+cases = [
+    ('baseline', 'Legacy baseline', 512, 4, 4, False, False),
+    ('microbatch1024', 'Larger microbatch', 1024, 4, 6, False, False),
+    ('cpu_moe', 'CPU-MoE hybrid', 1024, 4, 6, True, False),
+    ('max_batch', 'Maximum batch', 2048, 4, 6, True, False),
+    ('gpu_kv', 'GPU KV test', 1024, 4, 6, True, True),
+]
+
+# Output is atomically separated per run; raw observations allow re-ranking later.
+stamp = dt.datetime.now().strftime('%Y%m%d-%H%M%S')
+outdir = state / ('benchmark-' + stamp)
+outdir.mkdir(parents=True, exist_ok=False)
+print('Benchmark output:', outdir, flush=True)
+
+help_text = subprocess.run(['llama-server', '--help'], capture_output=True, text=True, timeout=30)
+help_output = (help_text.stdout + help_text.stderr)
+for required in ('--cpu-moe', '--no-kv-offload', '--cache-type-k', '--ubatch-size',
+                 '--spec-type', '--spec-draft-n-max'):
+    if required not in help_output:
+        sys.exit('This llama-server build is missing required flag: ' + required)
+
+base_url = 'http://' + ('[::1]' if host == '::1' else host) + ':' + str(port)
+
+def request(path, payload=None, timeout=None):
+    data = None if payload is None else json.dumps(payload).encode('utf-8')
+    req = urllib.request.Request(base_url + path, data=data,
+                                 headers={'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req, timeout=timeout or request_timeout) as r:
+        return json.loads(r.read().decode('utf-8'))
+
+def available_port():
+    with socket.socket(socket.AF_INET6 if host == '::1' else socket.AF_INET) as s:
+        s.settimeout(1)
+        try:
+            s.connect((host, port))
+            return False
+        except ConnectionRefusedError:
+            return True
+        except OSError as e:
+            raise RuntimeError(f'Cannot check {host}:{port}: {e}')
+
+def stop_process(proc):
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=10)
+
+active = None
+
+def interrupted(signum, frame):
+    raise KeyboardInterrupt()
+
+signal.signal(signal.SIGTERM, interrupted)
+
+# Real answers, not a language-model judge. Deterministic exact checks
+# and similarity to the baseline are reported as separate quality signals.
+questions = [
+    ('literal', 'Return exactly ARCH_LINUX_OK and nothing else.', 'ARCH_LINUX_OK'),
+    ('arithmetic', 'Compute 17 times 19. Answer with digits only.', '323'),
+    ('command', 'What command displays the current Linux kernel release? Answer with the command only.', 'uname -r'),
+]
+
+def extract_answer(result):
+    return str(result.get('content', '')).strip()
+
+def eval_answer(text, expected):
+    # Thinking-capable models may expose separate reasoning; assess only final text.
+    import re
+    clean = re.sub(r'<think>.*?</think>', '', text, flags=re.S | re.I).strip()
+    return int(clean.strip('` \n\t') == expected)
+
+def tokenize(prompt):
+    response = request('/tokenize', {'content': prompt, 'add_special': True})
+    tokens = response.get('tokens')
+    if not isinstance(tokens, list):
+        raise RuntimeError('/tokenize did not return tokens')
+    return len(tokens)
+
+def make_prompt(target, trial):
+    # Stable per-trial prompt across every case; the unique prefix avoids
+    # accidentally benchmarking reuse of the preceding request's KV cache.
+    prefix = f'Benchmark sample {trial}, target {target}. Summarize this data in one word.\n'
+    line = 'Network interfaces use routes and metrics; Linux processes have PIDs and file descriptors.\n'
+    n0 = tokenize(prefix)
+    n1 = tokenize(prefix + line * 16)
+    approx = max(1, round((target - n0) * 16 / max(1, n1 - n0)))
+    low = max(1, approx - max(15, approx // 4))
+    high = approx + max(15, approx // 4)
+    # Binary search for a token length close to the requested size.
+    while low < high:
+        mid = (low + high) // 2
+        if tokenize(prefix + line * mid) < target:
+            low = mid + 1
+        else:
+            high = mid
+    options = [(abs(tokenize(prefix + line * max(1, n)) - target), n)
+               for n in (low - 1, low, low + 1)]
+    count = min(options)[1]
+    prompt = prefix + line * max(1, count)
+    return prompt, tokenize(prompt)
+
+def completion(prompt, tokens):
+    data = request('/completion', {
+        'prompt': prompt, 'n_predict': tokens, 'temperature': 0,
+        'seed': 42, 'cache_prompt': False, 'stream': False,
+        'top_k': 1,
+    })
+    timing = data.get('timings', {})
+    if not isinstance(timing, dict):
+        raise RuntimeError('Missing completion timings')
+    return data, timing
+
+def timing_rate(timing, kind):
+    nkey, mkey, rkey = ('prompt_n', 'prompt_ms', 'prompt_per_second') if kind == 'prompt' else ('predicted_n', 'predicted_ms', 'predicted_per_second')
+    n, ms = float(timing.get(nkey, 0) or 0), float(timing.get(mkey, 0) or 0)
+    if n > 0 and ms > 0:
+        return n * 1000 / ms
+    if float(timing.get(rkey, 0) or 0) > 0:
+        return float(timing[rkey])
+    raise RuntimeError('No valid ' + kind + ' timing in ' + repr(timing))
+
+def launch(case):
+    ident, name, ub, threads, batch_threads, cpu_moe, gpu_kv = case
+    args = ['llama-server', '-m', model, '--alias', 'mellum21',
+            '--host', host, '--port', str(port), '-c', str(ctx), '-np', '1',
+            '-t', str(threads), '-tb', str(batch_threads), '-b', '2048',
+            '-ub', str(ub), '-fa', 'on', '-ctk', 'q4_0' if gpu_kv else 'q8_0',
+            '-ctv', 'q4_0', '-ngl', ngl, '-dev', device,
+            '-fit', 'off', '--load-mode', 'mmap'] + mtp_args
+    if not gpu_kv:
+        args.append('--no-kv-offload')
+    if cpu_moe:
+        args.append('--cpu-moe')
+    logpath = outdir / (ident + '.log')
+    (outdir / (ident + '.command.json')).write_text(json.dumps(args, indent=2) + '\n')
+    log = open(logpath, 'w')
+    try:
+        proc = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    finally:
+        log.close()
+    deadline = time.monotonic() + start_timeout
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f'llama-server exited with {proc.returncode}; see {logpath}')
+        try:
+            status = request('/health', timeout=3)
+            if status.get('status') == 'ok':
+                return proc
+        except (OSError, ValueError, urllib.error.URLError):
+            pass
+        time.sleep(1)
+    stop_process(proc)
+    raise RuntimeError(f'Health readiness timeout after {start_timeout}s; see {logpath}')
+
+results = []
+raw = []
+answers = {}
+summary_path = outdir / 'ranked.tsv'
+columns = ['rank', 'configuration', 'status', 'model', 'mtp_depth', 'batch', 'ubatch', 'threads',
+           'batch_threads', 'moe', 'kv_placement', 'kv_k', 'kv_v',
+           'pp512_tps', 'pp2048_tps', 'pp8192_tps', 'decode_tps',
+           'decode_tokens', 'quality_exact', 'quality_agreement',
+           'relative_score', 'error']
+
+try:
+    if not available_port():
+        sys.exit(f'Port {port} is occupied; stop other servers before benchmarking.')
+    prompts = None
+    for ci, case in enumerate(cases):
+        ident, name, ub, threads, batch_threads, cpu_moe, gpu_kv = case
+        print(f'\n[{ci + 1}/{len(cases)}] {name}', flush=True)
+        row = dict(configuration=name, status='failed', model=model, mtp_depth=mtp_depth,
+                   batch=2048, ubatch=ub,
+                   threads=threads, batch_threads=batch_threads,
+                   moe='CPU' if cpu_moe else 'GPU',
+                   kv_placement='GPU' if gpu_kv else 'CPU',
+                   kv_k='q4_0' if gpu_kv else 'q8_0', kv_v='q4_0', error='')
+        try:
+            if not available_port():
+                raise RuntimeError('Port occupied by an unexpected process')
+            active = launch(case)
+            if prompts is None:
+                prompts = {(target, trial): make_prompt(target, trial)
+                           for target in (512, 2048, 8192)
+                           for trial in range(repeats)}
+                (outdir / 'prompt_token_counts.json').write_text(json.dumps(
+                    {f'{k[0]}_{k[1]}': v[1] for k, v in prompts.items()}, indent=2) + '\n')
+            # Warm up prefill and decode, never include these in the statistics.
+            completion('Warm-up run. Say ready.', 16)
+            for target in (512, 2048, 8192):
+                speeds = []
+                for trial in range(repeats):
+                    prompt, actual = prompts[(target, trial)]
+                    data, timing = completion(prompt, 1)
+                    rate = timing_rate(timing, 'prompt')
+                    speeds.append(rate)
+                    raw.append(dict(case=ident, phase=f'pp{target}', trial=trial,
+                                    target_tokens=target, actual_tokens=actual,
+                                    timings=timing))
+                row[f'pp{target}_tps'] = round(statistics.median(speeds), 2)
+                print(f'  pp{target}: {row[f"pp{target}_tps"]:.2f} tok/s', flush=True)
+            decodes, decoded_counts = [], []
+            for trial in range(repeats):
+                data, timing = completion('List 40 distinct Linux shell commands, one per line, with a three-word explanation for each.', 128)
+                rate = timing_rate(timing, 'predicted')
+                count = int(timing.get('predicted_n', 0) or 0)
+                if count < 96:
+                    raise RuntimeError(f'Decode returned only {count} tokens; requires at least 96')
+                decodes.append(rate)
+                decoded_counts.append(count)
+                raw.append(dict(case=ident, phase='decode', trial=trial, timings=timing,
+                                output=extract_answer(data)))
+            row['decode_tps'] = round(statistics.median(decodes), 2)
+            row['decode_tokens'] = min(decoded_counts)
+            quality = []
+            for qid, question, expected in questions:
+                data, timing = completion(question, 128)
+                answer = extract_answer(data)
+                exact = eval_answer(answer, expected)
+                quality.append(exact)
+                answers[(ident, qid)] = answer
+                raw.append(dict(case=ident, phase='quality', question=qid,
+                                expected=expected, answer=answer, exact=exact,
+                                timings=timing))
+            row['quality_exact'] = round(sum(quality) / len(quality), 3)
+            row['status'] = 'ok'
+            print(f'  decode: {row["decode_tps"]:.2f} tok/s; '
+                  f'quality: {sum(quality)}/{len(quality)} exact', flush=True)
+        except (Exception,) as exc:
+            row['error'] = str(exc).replace('\t', ' ').replace('\n', ' ')
+            print('  FAILED:', row['error'], flush=True)
+        finally:
+            stop_process(active)
+            active = None
+            # Make shutdown deterministic before starting another server.
+            time.sleep(1)
+        results.append(row)
+except KeyboardInterrupt:
+    print('Interrupted; writing partial results.', file=sys.stderr)
+finally:
+    stop_process(active)
+    baseline = {qid: answers.get(('baseline', qid), '') for qid, _, _ in questions}
+    ok = [r for r in results if r['status'] == 'ok']
+    for row in ok:
+        ident = next(c[0] for c in cases if c[1] == row['configuration'])
+        if all(baseline.values()):
+            row['quality_agreement'] = round(statistics.mean(
+                difflib.SequenceMatcher(None, baseline[qid], answers.get((ident, qid), '')).ratio()
+                for qid, _, _ in questions), 3)
+        else:
+            row['quality_agreement'] = ''
+    # Geometric mean across independent prefill sizes plus decode, normalized
+    # to the legacy baseline where possible. Penalize *objective* quality
+    # degradation, but keep similarity informational rather than a hard gate.
+    reference = next((r for r in ok if r['configuration'] == 'Legacy baseline'), None)
+    if reference:
+        fields = ('pp512_tps', 'pp2048_tps', 'pp8192_tps', 'decode_tps')
+        for row in ok:
+            ratios = [row[f] / reference[f] for f in fields]
+            # 50% of ranking weight on decoding, other half split over prompt lengths.
+            throughput = math.exp(sum(math.log(r) * w for r, w in
+                                      zip(ratios, (.125, .1875, .1875, .5))))
+            degradation = max(0, reference['quality_exact'] - row['quality_exact'])
+            row['relative_score'] = round(throughput * max(0, 1 - degradation), 4)
+    else:
+        for row in ok:
+            row['relative_score'] = ''
+    ok.sort(key=lambda r: (r['relative_score'] if r['relative_score'] != '' else
+                           r['decode_tps'], r['quality_exact']), reverse=True)
+    for i, row in enumerate(ok, 1):
+        row['rank'] = i
+    for row in results:
+        if row['status'] != 'ok':
+            row['rank'] = ''
+    with summary_path.open('w', newline='') as f:
+        writer = csv.DictWriter(f, fieldnames=columns, delimiter='\t', extrasaction='ignore')
+        writer.writeheader()
+        writer.writerows(ok + [r for r in results if r['status'] != 'ok'])
+    (outdir / 'observations.json').write_text(json.dumps(raw, indent=2) + '\n')
+    (outdir / 'metadata.json').write_text(json.dumps({
+        'model': model, 'mtp_depth': mtp_depth, 'mtp_argv': mtp_args,
+        'benchmark': 'legacy placement/batch sweep; fixed MTP depth, not a depth sweep',
+        'ctx': ctx, 'host': host, 'port': port, 'repeats': repeats,
+        'startup_timeout_s': start_timeout, 'request_timeout_s': request_timeout,
+        'ranking': '50% decode; 12.5% pp512; 18.75% pp2048; 18.75% pp8192; '
+                   'multiply by 1 minus objective quality degradation from baseline',
+        'timestamp': stamp,
+    }, indent=2) + '\n')
+    print('\nRanked TSV:', summary_path, flush=True)
+    print('Per-case logs and raw observations:', outdir, flush=True)
+    if ok:
+        print('Top configuration:', ok[0]['configuration'], flush=True)
+    else:
+        print('No successful configurations. Review per-case logs.', file=sys.stderr)
+        sys.exit(1)
+PYBENCH
+}
+
+case "$COMMAND" in
+  start|foreground) start_server ;;
+  benchmark|bench) benchmark ;;
+  restart) stop_server; start_server ;;
+  stop) stop_server ;;
+  status)
+    if running; then
+      echo "Running: PID $(cat "$PIDFILE") | http://$HOST:$PORT/"
+      curl -fsS --max-time 2 "http://$HOST:$PORT/props" 2>/dev/null | \
+        jq '{model_alias, n_ctx, n_ctx_train}' 2>/dev/null || true
+    else echo 'Stopped'; fi
+    ;;
+  logs)
+    if [[ -f "$LOGFILE" ]]; then tail -n 100 -f "$LOGFILE"; else echo 'No log yet'; fi
+    ;;
+  model) resolve_model; printf '%s\n' "$MODEL" ;;
+  -h|--help|help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

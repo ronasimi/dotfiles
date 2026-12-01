@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+import os
+import sys
+import csv
+import json
+import time
+import random
+import urllib.request
+import statistics
+import concurrent.futures
+from datetime import datetime
+
+URL = os.getenv("BENCH_URL", "http://192.168.1.101:8080")
+KEY = os.getenv("BENCH_KEY", "lfm-local")
+RUNS = int(os.getenv("RUNS", "2"))
+GEN = int(os.getenv("GEN", "256"))
+SIZES = list(map(int, sys.argv[1:])) or [512, 2048, 8192, 32768]
+BACKEND = os.getenv("BACKEND", "vulkan")
+
+def api(path, payload=None):
+    req = urllib.request.Request(
+        URL + path,
+        data=json.dumps(payload).encode() if payload is not None else None,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + KEY
+        }
+    )
+    with urllib.request.urlopen(req, timeout=7200) as r:
+        return json.load(r)
+
+def prompt_tokens(n, seed):
+    rng = random.Random(seed)
+    text = "".join(
+        f"System event {i}: service {rng.randrange(10000)} "
+        f"reported status {rng.randrange(256)}.\n"
+        for i in range(n // 5 + 100)
+    )
+    tokens = api("/tokenize", {
+        "content": text,
+        "add_special": True
+    })["tokens"]
+    if len(tokens) < n:
+        raise RuntimeError("Insufficient prompt tokens")
+    return tokens[:n]
+
+def bench(tokens, slot):
+    start = time.perf_counter()
+    result = api("/completion", {
+        "prompt": tokens,
+        "n_predict": GEN,
+        "temperature": 0,
+        "seed": 42,
+        "ignore_eos": True,
+        "cache_prompt": False,
+        "stream": False,
+        "id_slot": slot
+    })
+    elapsed = time.perf_counter() - start
+    t = result["timings"]
+    return {
+        "slot": slot,
+        "prompt_tokens": t["prompt_n"],
+        "generated_tokens": t["predicted_n"],
+        "prefill_tps": round(t["prompt_per_second"], 2),
+        "decode_tps": round(t["predicted_per_second"], 2),
+        "prefill_ms": round(t["prompt_ms"], 2),
+        "decode_ms": round(t["predicted_ms"], 2),
+        "wall_s": round(elapsed, 3)
+    }
+
+slots = api("/slots")
+print("Server slots:",
+      [(s["id"], s["n_ctx"]) for s in slots])
+
+assert len(slots) >= 2, "Two slots required"
+assert min(s["n_ctx"] for s in slots[:2]) >= max(SIZES) + GEN, \
+       "Insufficient context"
+
+stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+path = f"rx6400-{BACKEND}-{stamp}.tsv"
+
+print("Warming up...")
+bench(prompt_tokens(128, 0), 0)
+bench(prompt_tokens(128, 1), 1)
+
+fields = [
+    "backend", "concurrency", "target_prompt", "run",
+    "slot", "prompt_tokens", "generated_tokens",
+    "prefill_tps", "decode_tps", "prefill_ms",
+    "decode_ms", "wall_s", "aggregate_e2e_tps"
+]
+
+summary = []
+
+with open(path, "w", newline="") as f:
+    writer = csv.DictWriter(f, fields, delimiter="\t")
+    writer.writeheader()
+
+    for n in SIZES:
+        for concurrency in (1, 2):
+            group = []
+            aggregates = []
+
+            for run in range(1, RUNS + 1):
+                prompts = [
+                    prompt_tokens(n, n + run * 100 + i)
+                    for i in range(concurrency)
+                ]
+
+                start = time.perf_counter()
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=concurrency
+                ) as pool:
+                    futures = [
+                        pool.submit(bench, p, i)
+                        for i, p in enumerate(prompts)
+                    ]
+                    results = [x.result() for x in futures]
+
+                duration = time.perf_counter() - start
+                aggregate = sum(
+                    r["generated_tokens"] for r in results
+                ) / duration
+
+                aggregates.append(aggregate)
+
+                for r in results:
+                    group.append(r)
+                    writer.writerow({
+                        "backend": BACKEND,
+                        "concurrency": concurrency,
+                        "target_prompt": n,
+                        "run": run,
+                        **r,
+                        "aggregate_e2e_tps": round(aggregate, 2)
+                    })
+                    f.flush()
+                    print(
+                        f"{n:>6} ctx | {concurrency} slots | "
+                        f"run {run} | slot {r['slot']} | "
+                        f"PP {r['prefill_tps']:>8.2f} | "
+                        f"TG {r['decode_tps']:>7.2f} | "
+                        f"E2E aggregate {aggregate:.2f}",
+                        flush=True
+                    )
+
+            summary.append((
+                n, concurrency,
+                statistics.mean(r["prefill_tps"] for r in group),
+                statistics.mean(r["decode_tps"] for r in group),
+                statistics.mean(aggregates)
+            ))
+
+print("\nSUMMARY")
+print(f"{'Prompt':>8} {'Slots':>6} {'Prefill':>10} "
+      f"{'Decode':>10} {'E2E agg':>10}")
+
+for n, c, pp, tg, agg in summary:
+    print(f"{n:>8} {c:>6} {pp:>10.2f} "
+          f"{tg:>10.2f} {agg:>10.2f}")
+
+print(f"\nResults: {path}")
